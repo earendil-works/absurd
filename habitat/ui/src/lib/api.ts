@@ -1,19 +1,219 @@
 import { getRuntimeConfig } from "@/lib/runtime";
 
-const runtimeConfig = getRuntimeConfig();
+export type TaskStatus =
+  "pending" | "running" | "sleeping" | "completed" | "failed" | "cancelled";
 
-function apiURL(path: string): string {
-  return `${runtimeConfig.apiBasePath}${path}`;
+export const TASK_STATUSES: TaskStatus[] = [
+  "pending",
+  "running",
+  "sleeping",
+  "completed",
+  "failed",
+  "cancelled",
+];
+
+export type Json = unknown;
+
+export interface ActivityBucket {
+  start: string;
+  /** Too busy to count; extrapolated from a sample. */
+  estimated?: boolean;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  active: number;
 }
 
-export interface QueueMetrics {
+export interface Activity {
+  windowSeconds: number;
+  bucketSeconds: number;
+  buckets: ActivityBucket[];
+  sampled: boolean;
+  created: number;
+  completed: number;
+  failed: number;
+}
+
+export interface QueueStats {
   queueName: string;
-  queueLength: number;
-  queueVisibleLength: number;
-  newestMsgAt?: string | null;
-  oldestMsgAt?: string | null;
-  totalMessages: number;
-  scrapeTime: string;
+  createdAt?: string;
+  storageMode?: string;
+  defaultPartition?: string;
+  partitionLookahead?: string;
+  partitionLookback?: string;
+  cleanupTtl?: string;
+  cleanupLimit?: number;
+  detachMode?: string;
+  detachMinAge?: string;
+  pending: number;
+  ready: number;
+  running: number;
+  sleeping: number;
+  oldestReadyAt?: string;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  total: number;
+  countsExact: boolean;
+  taskTableBytes: number;
+  activity?: Activity;
+  error?: string;
+}
+
+export interface RunSummary {
+  taskId: string;
+  runId: string;
+  queueName: string;
+  taskName: string;
+  status: TaskStatus;
+  taskStatus: TaskStatus;
+  attempt: number;
+  maxAttempts?: number;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  failedAt?: string;
+  availableAt?: string;
+  workerId?: string;
+  wakeEvent?: string;
+  matchField?: "params" | "failure";
+  match?: string;
+}
+
+export interface TaskListResponse {
+  items: RunSummary[];
+  olderCursor?: string;
+  newerCursor?: string;
+  hasOlder: boolean;
+  hasNewer: boolean;
+  searchMode?: "id" | "text";
+  scanLimited: boolean;
+  scannedBack?: string;
+}
+
+export interface TaskListQuery {
+  q?: string;
+  status?: string;
+  failedRunScope?: "all" | "terminal";
+  queue?: string;
+  taskName?: string;
+  taskId?: string;
+  after?: string;
+  before?: string;
+  cursor?: string;
+  direction?: "older" | "newer";
+  limit?: number;
+}
+
+export interface Task {
+  taskId: string;
+  queueName: string;
+  taskName: string;
+  status: TaskStatus;
+  attempts: number;
+  maxAttempts?: number;
+  enqueuedAt?: string;
+  firstStartedAt?: string;
+  cancelledAt?: string;
+  idempotencyKey?: string;
+  lastAttemptRunId?: string;
+  params?: Json;
+  headers?: Json;
+  retryStrategy?: Json;
+  cancellation?: Json;
+  result?: Json;
+}
+
+export interface Run {
+  runId: string;
+  attempt: number;
+  status: TaskStatus;
+  workerId?: string;
+  claimExpiresAt?: string;
+  availableAt?: string;
+  wakeEvent?: string;
+  eventPayload?: Json;
+  createdAt?: string;
+  startedAt?: string;
+  completedAt?: string;
+  failedAt?: string;
+  result?: Json;
+  failureReason?: Json;
+}
+
+export interface Checkpoint {
+  stepName: string;
+  status: string;
+  ownerRunId?: string;
+  updatedAt: string;
+  size: number;
+  state?: Json;
+  stateOmitted?: boolean;
+}
+
+export interface Wait {
+  runId: string;
+  stepName: string;
+  eventName: string;
+  timeoutAt?: string;
+  createdAt: string;
+  emitted: boolean;
+  emittedAt?: string;
+}
+
+export interface TaskDetail {
+  task: Task;
+  runs: Run[];
+  runCount: number;
+  checkpoints: Checkpoint[];
+  waits: Wait[];
+}
+
+export interface RunDetail {
+  task: Task;
+  run: Run;
+  checkpoints: Checkpoint[];
+  waits: Wait[];
+}
+
+export interface EventSummary {
+  queueName: string;
+  eventName: string;
+  emittedAt: string;
+  payloadSize: number;
+  preview: string;
+  awaitedSince?: string;
+  waiting: number;
+}
+
+export interface EventListResponse {
+  items: EventSummary[];
+  olderCursor?: string;
+}
+
+export interface EventWaiter {
+  taskId: string;
+  runId: string;
+  taskName: string;
+  stepName: string;
+  timeoutAt?: string;
+  createdAt: string;
+}
+
+export interface EventDetail {
+  queueName: string;
+  eventName: string;
+  emitted: boolean;
+  emittedAt?: string;
+  payload?: Json;
+  waiters: EventWaiter[];
+}
+
+export interface LocatedId {
+  kind: "task" | "run";
+  queueName: string;
+  taskId: string;
+  runId?: string;
 }
 
 export class APIError extends Error {
@@ -25,311 +225,122 @@ export class APIError extends Error {
   }
 }
 
-const defaultHeaders = {
-  Accept: "application/json",
-};
+function apiURL(path: string, params?: object): string {
+  const url = `${getRuntimeConfig().apiBasePath}${path}`;
+  if (!params) return url;
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") {
+      search.set(key, String(value));
+    }
+  }
+  const query = search.toString();
+  return query ? `${url}?${query}` : url;
+}
 
-async function handleResponse<T>(response: Response): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestInit & { params?: object } = {},
+): Promise<T> {
+  const { params, ...rest } = init;
+  const response = await fetch(apiURL(path, params), {
+    ...rest,
+    headers: { Accept: "application/json", ...rest.headers },
+  });
   if (!response.ok) {
-    const message = await extractErrorMessage(response);
+    let message = `Request failed with status ${response.status}`;
+    try {
+      const payload = await response.json();
+      if (typeof payload?.error === "string" && payload.error.trim()) {
+        message = payload.error;
+      }
+    } catch {
+      // not JSON
+    }
     throw new APIError(message, response.status);
   }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
   return (await response.json()) as T;
 }
 
-async function extractErrorMessage(response: Response): Promise<string> {
-  try {
-    const payload = await response.clone().json();
-    if (payload && typeof payload === "object" && "error" in payload) {
-      const value = (payload as { error?: string }).error;
-      if (typeof value === "string" && value.trim() !== "") {
-        return value;
-      }
-    }
-  } catch {
-    // ignore json parsing failure
-  }
-
-  try {
-    const text = await response.text();
-    if (text.trim() !== "") {
-      return text;
-    }
-  } catch {
-    // ignore
-  }
-
-  return `request failed with status ${response.status}`;
+function post<T>(path: string, body: unknown): Promise<T> {
+  return request<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
-export async function fetchMetrics(): Promise<QueueMetrics[]> {
-  const result = await handleResponse<{ queues: QueueMetrics[] }>(
-    await fetch(apiURL("/metrics"), {
-      headers: defaultHeaders,
+export const api = {
+  queues: (signal?: AbortSignal) =>
+    request<{ queues: QueueStats[]; generatedAt: string }>("/queues", {
+      signal,
     }),
-  );
-
-  return result.queues ?? [];
-}
-
-export interface TaskSummary {
-  taskId: string;
-  runId: string;
-  queueName: string;
-  taskName: string;
-  status: string;
-  attempt: number;
-  maxAttempts?: number | null;
-  createdAt: string;
-  updatedAt: string;
-  completedAt?: string | null;
-  workerId?: string;
-  params?: string;
-}
-
-export interface CheckpointState {
-  stepName: string;
-  state: any; // JSON object
-  status: string;
-  ownerRunId?: string | null;
-  expiresAt?: string | null;
-  updatedAt: string;
-}
-
-export interface WaitState {
-  waitType: string;
-  wakeAt?: string | null;
-  wakeEvent?: string | null;
-  stepName?: string | null;
-  payload?: any;
-  eventPayload?: any;
-  emittedAt?: string | null;
-  updatedAt: string;
-}
-
-export interface TaskDetail extends TaskSummary {
-  params?: any; // JSON object
-  retryStrategy?: any | null;
-  headers?: any | null;
-  state?: any | null;
-  checkpoints: CheckpointState[];
-  waits: WaitState[];
-}
-
-export interface RetryTaskResult {
-  taskId: string;
-  runId: string;
-  attempt: number;
-  created: boolean;
-  queueName: string;
-}
-
-export interface QueueSummary {
-  queueName: string;
-  createdAt?: string | null;
-  pendingCount: number;
-  runningCount: number;
-  sleepingCount: number;
-  completedCount: number;
-  failedCount: number;
-  cancelledCount: number;
-}
-
-export interface QueueEvent {
-  queueName: string;
-  eventName: string;
-  payload?: any;
-  emittedAt?: string | null;
-  createdAt: string;
-}
-
-export interface TaskListResponse {
-  items: TaskSummary[];
-  total: number; // -1 when the backend skips expensive exact counts
-  hasMore: boolean;
-  page: number;
-  perPage: number;
-  availableStatuses: string[];
-  availableQueues: string[];
-  availableTaskNames: string[];
-}
-
-export type FailedRunScope = "all" | "terminal";
-
-export interface TaskListQuery {
-  search?: string;
-  status?: string | null;
-  failedRunScope?: FailedRunScope | null;
-  queue?: string | null;
-  taskName?: string | null;
-  taskId?: string | null;
-  after?: string | null;
-  before?: string | null;
-  page?: number;
-  perPage?: number;
-}
-
-export async function fetchTasks(
-  filters: TaskListQuery = {},
-): Promise<TaskListResponse> {
-  const params = new URLSearchParams();
-  const search = filters.search?.trim();
-  if (search) {
-    params.set("q", search);
-  }
-  if (filters.status) {
-    params.set("status", filters.status);
-  }
-  if (filters.failedRunScope) {
-    params.set("failedRunScope", filters.failedRunScope);
-  }
-  if (filters.queue) {
-    params.set("queue", filters.queue);
-  }
-  if (filters.taskName) {
-    params.set("taskName", filters.taskName);
-  }
-  if (filters.taskId) {
-    params.set("taskId", filters.taskId);
-  }
-  if (filters.after) {
-    params.set("after", filters.after);
-  }
-  if (filters.before) {
-    params.set("before", filters.before);
-  }
-  if (typeof filters.page === "number" && Number.isFinite(filters.page)) {
-    params.set("page", String(filters.page));
-  }
-  if (typeof filters.perPage === "number" && Number.isFinite(filters.perPage)) {
-    params.set("perPage", String(filters.perPage));
-  }
-
-  const query = params.toString();
-  const url = query ? `${apiURL("/tasks")}?${query}` : apiURL("/tasks");
-
-  return handleResponse<TaskListResponse>(
-    await fetch(url, {
-      headers: defaultHeaders,
+  queue: (name: string, window: "1h" | "24h", signal?: AbortSignal) =>
+    request<{ queue: QueueStats; generatedAt: string }>(
+      `/queues/${encodeURIComponent(name)}`,
+      { params: { window }, signal },
+    ),
+  tasks: (query: TaskListQuery, signal?: AbortSignal) =>
+    request<TaskListResponse>("/tasks", { params: query, signal }),
+  task: (taskId: string, queue?: string, signal?: AbortSignal) =>
+    request<TaskDetail>(`/tasks/${encodeURIComponent(taskId)}`, {
+      params: { queue },
+      signal,
     }),
-  );
-}
-
-export async function fetchTask(runId: string): Promise<TaskDetail> {
-  return handleResponse<TaskDetail>(
-    await fetch(apiURL(`/tasks/${runId}`), {
-      headers: defaultHeaders,
+  checkpointState: (taskId: string, queue: string, name: string) =>
+    request<{ state: Json }>(
+      `/tasks/${encodeURIComponent(taskId)}/checkpoints`,
+      { params: { queue, name } },
+    ),
+  run: (runId: string, queue?: string, signal?: AbortSignal) =>
+    request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, {
+      params: { queue },
+      signal,
     }),
-  );
+  taskNames: (queue?: string, signal?: AbortSignal) =>
+    request<{ names: string[] }>("/task-names", { params: { queue }, signal }),
+  lookup: (id: string) =>
+    request<{ matches: LocatedId[] }>("/lookup", { params: { id } }),
+  events: (
+    query: {
+      queue?: string;
+      q?: string;
+      state?: "awaited";
+      after?: string;
+      before?: string;
+      cursor?: string;
+      limit?: number;
+    },
+    signal?: AbortSignal,
+  ) => request<EventListResponse>("/events", { params: query, signal }),
+  event: (queue: string, name: string, signal?: AbortSignal) =>
+    request<EventDetail>("/event", { params: { queue, name }, signal }),
+  retry: (input: {
+    taskId: string;
+    queueName: string;
+    spawnNewTask?: boolean;
+    maxAttempts?: number;
+    extraAttempts?: number;
+  }) =>
+    post<{
+      taskId: string;
+      runId: string;
+      attempt: number;
+      created: boolean;
+      queueName: string;
+    }>("/tasks/retry", input),
+  cancel: (input: { taskId: string; queueName: string }) =>
+    post<{ taskId: string }>("/tasks/cancel", input),
+};
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error ?? "Unknown error");
 }
 
-export interface RetryTaskInput {
-  taskId: string;
-  queueName: string;
-  spawnNewTask?: boolean;
-  maxAttempts?: number;
-  extraAttempts?: number;
-}
+const UUID_RE =
+  /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 
-export async function retryTask(
-  input: RetryTaskInput,
-): Promise<RetryTaskResult> {
-  return handleResponse<RetryTaskResult>(
-    await fetch(apiURL("/tasks/retry"), {
-      method: "POST",
-      headers: {
-        ...defaultHeaders,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(input),
-    }),
-  );
-}
-
-export async function fetchQueues(): Promise<QueueSummary[]> {
-  return handleResponse<QueueSummary[]>(
-    await fetch(apiURL("/queues"), {
-      headers: defaultHeaders,
-    }),
-  );
-}
-
-export async function fetchQueueTasks(
-  queueName: string,
-): Promise<TaskSummary[]> {
-  return handleResponse<TaskSummary[]>(
-    await fetch(apiURL(`/queues/${queueName}/tasks`), {
-      headers: defaultHeaders,
-    }),
-  );
-}
-
-export interface QueueEventFilters {
-  eventName?: string;
-  limit?: number;
-}
-
-export async function fetchQueueEvents(
-  queueName: string,
-  filters: QueueEventFilters = {},
-): Promise<QueueEvent[]> {
-  const params = new URLSearchParams();
-  if (filters.eventName) {
-    params.set("eventName", filters.eventName);
-  }
-  if (typeof filters.limit === "number" && Number.isFinite(filters.limit)) {
-    params.set("limit", String(filters.limit));
-  }
-  const query = params.toString();
-  const baseURL = apiURL(`/queues/${queueName}/events`);
-  const url = query ? `${baseURL}?${query}` : baseURL;
-
-  return handleResponse<QueueEvent[]>(
-    await fetch(url, {
-      headers: defaultHeaders,
-    }),
-  );
-}
-
-export interface EventLogFilters {
-  queue?: string | null;
-  eventName?: string | null;
-  after?: string | null;
-  before?: string | null;
-  limit?: number;
-}
-
-export async function fetchEvents(
-  filters: EventLogFilters = {},
-): Promise<QueueEvent[]> {
-  const params = new URLSearchParams();
-  if (filters.queue) {
-    params.set("queue", filters.queue);
-  }
-  if (filters.eventName) {
-    params.set("eventName", filters.eventName);
-  }
-  if (filters.after) {
-    params.set("after", filters.after);
-  }
-  if (filters.before) {
-    params.set("before", filters.before);
-  }
-  if (typeof filters.limit === "number" && Number.isFinite(filters.limit)) {
-    params.set("limit", String(filters.limit));
-  }
-
-  const query = params.toString();
-  const url = query ? `${apiURL("/events")}?${query}` : apiURL("/events");
-
-  return handleResponse<QueueEvent[]>(
-    await fetch(url, {
-      headers: defaultHeaders,
-    }),
-  );
+export function looksLikeUUID(value: string): boolean {
+  return UUID_RE.test(value.trim());
 }

@@ -22,6 +22,7 @@ const (
 	defaultDBSSLCert     = ""
 	defaultDBSSLRootCert = ""
 	defaultDBSSLKey      = ""
+	defaultMaxDBConns    = 8
 )
 
 // Config captures runtime configuration for the dashboard server.
@@ -29,6 +30,9 @@ type Config struct {
 	ListenAddress string
 	BasePath      string
 	DB            DBConfig
+	// MaxDBConns caps the connections Habitat opens, so that a busy
+	// dashboard cannot crowd out the workers.
+	MaxDBConns int
 }
 
 // DBConfig describes how to connect to Postgres.
@@ -53,6 +57,7 @@ func FromArgs(args []string) (Config, error) {
 	cfg := Config{
 		ListenAddress: envDefault("LISTEN", defaultListenAddress),
 		BasePath:      envDefault("BASE_PATH", defaultBasePath),
+		MaxDBConns:    envDefaultInt("DB_MAX_CONNS", defaultMaxDBConns),
 		DB: DBConfig{
 			URL:         envDefault("DB_URL", defaultDBURL),
 			Host:        envDefault("DB_HOST", defaultDBHost),
@@ -69,6 +74,7 @@ func FromArgs(args []string) (Config, error) {
 
 	fs.StringVar(&cfg.ListenAddress, "listen", cfg.ListenAddress, "address to listen on (e.g. :7890)")
 	fs.StringVar(&cfg.BasePath, "base-path", cfg.BasePath, "URL path prefix to serve under (e.g. /habitat)")
+	fs.IntVar(&cfg.MaxDBConns, "db-max-conns", cfg.MaxDBConns, "maximum number of open database connections")
 	fs.StringVar(&cfg.DB.URL, "db-url", cfg.DB.URL, "Postgres connection URL")
 	fs.StringVar(&cfg.DB.Host, "db-host", cfg.DB.Host, "Postgres host")
 	fs.IntVar(&cfg.DB.Port, "db-port", cfg.DB.Port, "Postgres port")

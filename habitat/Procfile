@@ -1,2 +1,2 @@
-backend: watchexec -r -w . -i node_modules/ --exts go -- sh -c "'go run cmd/habitat/main.go run'"
+backend: if command -v watchexec >/dev/null; then exec watchexec -r -w cmd -w internal --exts go -- go run ./cmd/habitat run; else echo "watchexec not found (brew install watchexec); running without auto-reload"; exec go run ./cmd/habitat run; fi
 ui: cd ui && npm run dev -- --host 127.0.0.1 --port 7891

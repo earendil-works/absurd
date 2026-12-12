@@ -15,39 +15,22 @@ function normalizePrefix(value: string | undefined | null): string {
   if (trimmed === "" || trimmed === "/") {
     return "";
   }
-
   const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   return path.replace(/\/+$/, "");
 }
 
-function joinPrefixes(...parts: Array<string | undefined | null>): string {
-  let result = "";
-  for (const part of parts) {
-    const normalized = normalizePrefix(part);
-    if (!normalized) {
-      continue;
-    }
-    if (!result) {
-      result = normalized;
-      continue;
-    }
-    result += normalized;
-  }
-  return result;
-}
+let cached: RuntimeConfig | null = null;
 
+/** The URL prefixes the server injected into index.html. */
 export function getRuntimeConfig(): RuntimeConfig {
+  if (cached) return cached;
   const raw = window.__HABITAT_RUNTIME_CONFIG__;
-
   const basePath = normalizePrefix(raw?.basePath);
-  const apiBasePath =
-    normalizePrefix(raw?.apiBasePath) || joinPrefixes(basePath, "/api");
-  const staticBasePath =
-    normalizePrefix(raw?.staticBasePath) || joinPrefixes(basePath, "/_static");
-
-  return {
+  cached = {
     basePath,
-    apiBasePath: apiBasePath || "/api",
-    staticBasePath: staticBasePath || "/_static",
+    apiBasePath: normalizePrefix(raw?.apiBasePath) || `${basePath}/api`,
+    staticBasePath:
+      normalizePrefix(raw?.staticBasePath) || `${basePath}/_static`,
   };
+  return cached;
 }

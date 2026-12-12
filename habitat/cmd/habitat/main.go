@@ -51,6 +51,11 @@ func run(args []string) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
+	if cfg.MaxDBConns > 0 {
+		db.SetMaxOpenConns(cfg.MaxDBConns)
+		db.SetMaxIdleConns(cfg.MaxDBConns)
+	}
+	db.SetConnMaxIdleTime(5 * time.Minute)
 
 	pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
