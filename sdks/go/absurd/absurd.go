@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -324,6 +325,12 @@ func (t TaskDefinition[P, R]) buildRegistered(defaultQueue string) (registeredTa
 	}, nil
 }
 
+// RegisteredTask describes a locally registered task and its resolved queue.
+type RegisteredTask struct {
+	Name  string
+	Queue string
+}
+
 type registeredTask struct {
 	name                  string
 	queueName             string
@@ -464,6 +471,21 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) QueueName() string { return c.queueName }
+
+// Tasks returns a snapshot of the client's registered tasks, sorted by name.
+func (c *Client) Tasks() []RegisteredTask {
+	c.registryMu.RLock()
+	tasks := make([]RegisteredTask, 0, len(c.registry))
+	for _, task := range c.registry {
+		tasks = append(tasks, RegisteredTask{Name: task.name, Queue: task.queueName})
+	}
+	c.registryMu.RUnlock()
+
+	slices.SortFunc(tasks, func(a, b RegisteredTask) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return tasks
+}
 
 func (c *Client) Register(task taskRegistration) error {
 	registered, err := task.buildRegistered(c.queueName)

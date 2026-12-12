@@ -264,6 +264,18 @@ absurd.Task(
 | `DefaultMaxAttempts` | `int` | Client default | Default max attempts |
 | `DefaultCancellation` | `*CancellationPolicy` | `nil` | Default cancellation policy |
 
+### Listing registered tasks
+
+`app.Tasks()` returns a snapshot of local registrations sorted by task name.
+Each `absurd.RegisteredTask` includes the resolved queue, whether set explicitly
+or inherited from the client. This does not query Postgres.
+
+```go
+for _, task := range app.Tasks() {
+    fmt.Printf("%s runs on %s\n", task.Name, task.Queue)
+}
+```
+
 ## Spawning Tasks
 
 ```go

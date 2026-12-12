@@ -1,9 +1,40 @@
 package absurd
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"slices"
 	"testing"
 )
+
+func TestClientTasks(t *testing.T) {
+	client, err := New(Options{DB: &sql.DB{}, QueueName: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tasks := client.Tasks(); len(tasks) != 0 {
+		t.Fatalf("expected no registered tasks, got %v", tasks)
+	}
+
+	handler := func(context.Context, string) (string, error) { return "", nil }
+	client.MustRegister(Task("sync", handler))
+	client.MustRegister(Task("email", handler, TaskOptions{QueueName: "notifications"}))
+
+	want := []RegisteredTask{
+		{Name: "email", Queue: "notifications"},
+		{Name: "sync", Queue: "main"},
+	}
+	got := client.Tasks()
+	if !slices.Equal(got, want) {
+		t.Fatalf("Tasks() = %v, want %v", got, want)
+	}
+
+	got[0].Queue = "changed"
+	if tasks := client.Tasks(); !slices.Equal(tasks, want) {
+		t.Fatalf("mutating the snapshot changed registrations: %v", tasks)
+	}
+}
 
 type fakeSQLStateError struct {
 	state string
