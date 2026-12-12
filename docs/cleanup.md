@@ -46,6 +46,11 @@ Queue-targeted cleanup is available for ad-hoc use:
 - `absurd.cleanup_tasks(queue, ttl_seconds, limit)`
 - `absurd.cleanup_events(queue, ttl_seconds, limit)`
 
+Task retention starts when a task completes, fails, or is cancelled, not when
+it is created. Cleanup processes eligible tasks in task ID order, up to the
+batch limit. It uses the creation time encoded in UUIDv7 task IDs to skip
+tasks too new to have expired.
+
 ## Partitioned Queue Lifecycle
 
 For partitioned queues, cleanup is only one piece of retention.

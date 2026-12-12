@@ -2122,124 +2122,76 @@ declare
   v_now timestamptz := absurd.current_time();
   v_cutoff timestamptz;
   v_deleted_count integer;
-  v_storage_mode text := 'unpartitioned';
+  v_task_id_bound uuid;
+  v_storage_mode text;
+  v_delete_idempotency text := '';
 begin
   if p_ttl_seconds is null or p_ttl_seconds < 0 then
     raise exception 'TTL must be a non-negative number of seconds';
   end if;
 
   v_cutoff := v_now - (p_ttl_seconds * interval '1 second');
+  if v_cutoff <= 'epoch'::timestamptz then
+    return 0;
+  end if;
+
+  -- A task cannot finish before it was spawned. Bound the primary key scan
+  -- by creation time, including the entire millisecond containing the cutoff.
+  -- The terminal timestamp below is still authoritative for long-lived tasks.
+  v_task_id_bound := absurd.uuidv7_floor(v_cutoff + interval '1 millisecond');
 
   select storage_mode into v_storage_mode
   from absurd.queues
   where queue_name = p_queue_name;
 
-  v_storage_mode := coalesce(v_storage_mode, 'unpartitioned');
-
+  -- Only partitioned queues store idempotency keys in a separate table.
   if v_storage_mode = 'partitioned' then
-    -- Delete in order: wait registrations, checkpoints, runs, idempotency keys,
-    -- then tasks.
-    execute format(
-      'with eligible_tasks as (
-          select t.task_id,
-                 case
-                   when t.state = ''completed'' then r.completed_at
-                   when t.state = ''failed'' then r.failed_at
-                   when t.state = ''cancelled'' then t.cancelled_at
-                   else null
-                 end as terminal_at
-            from absurd.%1$I t
-            left join absurd.%2$I r on r.run_id = t.last_attempt_run
-           where t.state in (''completed'', ''failed'', ''cancelled'')
-       ),
-       to_delete as (
-          select task_id
-            from eligible_tasks
-           where terminal_at is not null
-             and terminal_at < $1
-           order by terminal_at
-           limit $2
-       ),
-       del_waits as (
-          delete from absurd.%3$I w
-           where w.task_id in (select task_id from to_delete)
-       ),
-       del_checkpoints as (
-          delete from absurd.%4$I c
-           where c.task_id in (select task_id from to_delete)
-       ),
-       del_runs as (
-          delete from absurd.%2$I r
-           where r.task_id in (select task_id from to_delete)
-       ),
-       del_idempotency as (
-          delete from absurd.%5$I i
-           where i.task_id in (select task_id from to_delete)
-       ),
-       del_tasks as (
-          delete from absurd.%1$I t
-           where t.task_id in (select task_id from to_delete)
-           returning 1
-       )
-       select count(*) from del_tasks',
-      't_' || p_queue_name,
-      'r_' || p_queue_name,
-      'w_' || p_queue_name,
-      'c_' || p_queue_name,
+    v_delete_idempotency := format(
+      'del_idempotency as (
+         delete from absurd.%I where task_id in (select task_id from to_delete)
+       ),',
       'i_' || p_queue_name
-    )
-    into v_deleted_count
-    using v_cutoff, p_limit;
-  else
-    -- Unpartitioned queues keep idempotency key ownership on the task row,
-    -- so no side-table cleanup is needed.
-    execute format(
-      'with eligible_tasks as (
-          select t.task_id,
-                 case
-                   when t.state = ''completed'' then r.completed_at
-                   when t.state = ''failed'' then r.failed_at
-                   when t.state = ''cancelled'' then t.cancelled_at
-                   else null
-                 end as terminal_at
-            from absurd.%1$I t
-            left join absurd.%2$I r on r.run_id = t.last_attempt_run
-           where t.state in (''completed'', ''failed'', ''cancelled'')
-       ),
-       to_delete as (
-          select task_id
-            from eligible_tasks
-           where terminal_at is not null
-             and terminal_at < $1
-           order by terminal_at
-           limit $2
-       ),
-       del_waits as (
-          delete from absurd.%3$I w
-           where w.task_id in (select task_id from to_delete)
-       ),
-       del_checkpoints as (
-          delete from absurd.%4$I c
-           where c.task_id in (select task_id from to_delete)
-       ),
-       del_runs as (
-          delete from absurd.%2$I r
-           where r.task_id in (select task_id from to_delete)
-       ),
-       del_tasks as (
-          delete from absurd.%1$I t
-           where t.task_id in (select task_id from to_delete)
-           returning 1
-       )
-       select count(*) from del_tasks',
-      't_' || p_queue_name,
-      'r_' || p_queue_name,
-      'w_' || p_queue_name,
-      'c_' || p_queue_name
-    )
-    into v_deleted_count
-    using v_cutoff, p_limit;
+    );
   end if;
+
+  execute format(
+    'with to_delete as (
+        select t.task_id
+          from absurd.%1$I t
+          left join absurd.%2$I r on r.run_id = t.last_attempt_run
+         where t.task_id < $3
+           and t.state in (''completed'', ''failed'', ''cancelled'')
+           and case t.state
+                 when ''completed'' then r.completed_at
+                 when ''failed'' then r.failed_at
+                 when ''cancelled'' then t.cancelled_at
+               end < $1
+         order by t.task_id
+         limit $2
+     ),
+     del_waits as (
+        delete from absurd.%3$I where task_id in (select task_id from to_delete)
+     ),
+     del_checkpoints as (
+        delete from absurd.%4$I where task_id in (select task_id from to_delete)
+     ),
+     del_runs as (
+        delete from absurd.%2$I where task_id in (select task_id from to_delete)
+     ),
+     %5$s
+     del_tasks as (
+        delete from absurd.%1$I where task_id in (select task_id from to_delete)
+        returning 1
+     )
+     select count(*) from del_tasks',
+    't_' || p_queue_name,
+    'r_' || p_queue_name,
+    'w_' || p_queue_name,
+    'c_' || p_queue_name,
+    v_delete_idempotency
+  )
+  into v_deleted_count
+  using v_cutoff, p_limit, v_task_id_bound;
 
   return v_deleted_count;
 end;
@@ -2304,7 +2256,9 @@ declare
   rnd bytea;
   i int;
 begin
-  if to_regprocedure('pg_catalog.uuidv7()') is not null then
+  -- Native uuidv7() uses wall time, even when the session clock is overridden.
+  if to_regprocedure('pg_catalog.uuidv7()') is not null
+     and nullif(trim(current_setting('absurd.fake_now', true)), '') is null then
     return pg_catalog.uuidv7 ();
   end if;
   ts_ms := floor(extract(epoch from absurd.current_time()) * 1000)::bigint;

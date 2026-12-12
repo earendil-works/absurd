@@ -59,6 +59,73 @@ def test_cleanup_tasks_and_events(client):
     assert client.count_events(queue) == 0
 
 
+@pytest.mark.parametrize("storage_mode", ["unpartitioned", "partitioned"])
+def test_cleanup_skips_retained_history(client, storage_mode):
+    client.create_queue("history", storage_mode)
+    conn = client.conn
+    cutoff = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    client.set_fake_now(cutoff)
+    conn.execute(
+        """
+        with tasks as (
+            insert into absurd.t_history
+                (task_id, task_name, params, state, last_attempt_run, enqueue_at)
+            select absurd.uuidv7_floor(ts), 'task', '{}', 'completed',
+                   absurd.uuidv7_floor(ts), ts
+              from (
+                  select absurd.current_time() + i * interval '1 second' as ts
+                    from generate_series(-10, 29999) i
+              ) times
+            returning task_id, last_attempt_run, enqueue_at
+        )
+        insert into absurd.r_history
+            (run_id, task_id, attempt, state, available_at, completed_at)
+        select last_attempt_run, task_id, 1, 'completed', enqueue_at, enqueue_at
+          from tasks
+        """
+    )
+    conn.execute("analyze absurd.t_history")
+    conn.execute("analyze absurd.r_history")
+    client.set_fake_now(cutoff + timedelta(days=1))
+
+    def rows_read():
+        return conn.execute(
+            """
+            select sum(seq_tup_read + idx_tup_fetch)
+              from pg_stat_xact_user_tables
+             where schemaname = 'absurd'
+               and (relname like 't_history%' or relname like 'r_history%')
+            """
+        ).fetchone()[0]
+
+    before = rows_read()
+    assert client.cleanup_tasks("history", 86400) == 10
+    assert client.cleanup_tasks("history", 86400) == 0
+    assert rows_read() - before < 1000
+
+
+@pytest.mark.parametrize("storage_mode", ["unpartitioned", "partitioned"])
+def test_cleanup_uses_exact_terminal_cutoff(client, storage_mode):
+    queue = "boundary"
+    client.create_queue(queue, storage_mode)
+    cutoff = datetime(2025, 1, 1, microsecond=500, tzinfo=timezone.utc)
+    client.set_fake_now(cutoff - timedelta(days=1))
+    long_running = client.spawn_task(queue, "long-running")
+
+    # The expired task's UUID and the cutoff share the same millisecond.
+    client.set_fake_now(cutoff - timedelta(microseconds=1))
+    expired = client.spawn_task(queue, "short-lived")
+    client.cancel_task(queue, expired.task_id)
+    client.set_fake_now(cutoff)
+    client.cancel_task(queue, long_running.task_id)
+
+    client.set_fake_now(cutoff + timedelta(seconds=60))
+    assert client.cleanup_tasks(queue, 60, limit=1) == 1
+    assert client.get_task(queue, expired.task_id) is None
+    assert client.get_task(queue, long_running.task_id) is not None
+    assert client.cleanup_tasks(queue, 60) == 0
+
+
 def test_queue_management_round_trip(client):
     client.create_queue("main")
     client.create_queue("main")
