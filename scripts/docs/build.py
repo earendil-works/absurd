@@ -256,6 +256,7 @@ class Builder:
         self.warnings: list[str] = []
         self.md = markdown.Markdown(
             extensions=[
+                "admonition",
                 "tables",
                 "attr_list",
                 "md_in_html",

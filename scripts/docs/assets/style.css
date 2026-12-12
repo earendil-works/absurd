@@ -172,8 +172,8 @@ aside.toc a[aria-current]::before {
 /* Prose: the article. Blocks are spaced like Elanor's Prose: by the margin above each. */
 
 article { min-inline-size: 0; font: var(--semantic-typography-prose-primary); overflow-wrap: break-word; }
-article > *, article :where(li, blockquote) > * { margin-block: 0; }
-article > * + *, article :where(li, blockquote) > * + * { margin-block-start: var(--semantic-dimension-space-flow-small); }
+article > *, article :where(li, blockquote, .admonition) > * { margin-block: 0; }
+article > * + *, article :where(li, blockquote, .admonition) > * + * { margin-block-start: var(--semantic-dimension-space-flow-small); }
 article > * + :where(pre, .code-wrap, .tabbed-set, .table-scroll, figure, blockquote), article > :where(pre, .code-wrap, .tabbed-set, .table-scroll, figure, blockquote) + * { margin-block-start: var(--semantic-dimension-space-flow-medium); }
 article > * + h2 { margin-block-start: var(--semantic-dimension-space-flow-x-large); }
 article > * + h3 { margin-block-start: var(--semantic-dimension-space-flow-large); }
@@ -262,14 +262,17 @@ th { font-weight: var(--semantic-font-weight-ui-emphasis); }
 
 /* Quotes: the docs use them for notes, so they are callouts on Elanor's information
    surface (as the djs guide's "In short" asides). */
-blockquote {
+blockquote, .admonition {
   margin-inline: 0;
   padding: var(--semantic-dimension-space-padding-large) var(--semantic-dimension-space-padding-x-large);
   border-radius: var(--semantic-dimension-radius-medium);
   background: var(--semantic-color-background-fill-secondary-information);
 }
 blockquote > p:first-child > strong:first-child { color: var(--semantic-color-text-information); }
-blockquote :where(code) { background: var(--semantic-color-background-fill-ghost-neutral-active); }
+.admonition-title { font-weight: bold; color: var(--semantic-color-text-information); }
+.admonition.warning { background: var(--semantic-color-background-fill-secondary-warning); }
+.admonition.warning > .admonition-title { color: var(--semantic-color-text-warning); }
+:where(blockquote, .admonition) code { background: var(--semantic-color-background-fill-ghost-neutral-active); }
 
 /* Code blocks get a copy button (page.js), shown on hover or focus. */
 .code-wrap { position: relative; }
