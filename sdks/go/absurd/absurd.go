@@ -34,6 +34,7 @@ const (
 var (
 	ErrNoTaskContext = errors.New("absurd: no task context in context.Context")
 	ErrTaskNotFound  = errors.New("absurd: task not found")
+	ErrLostClaim     = errors.New("absurd: worker claim lost")
 )
 
 var (
@@ -413,6 +414,8 @@ type Client struct {
 	hooks              Hooks
 	registryMu         sync.RWMutex
 	registry           map[string]registeredTask
+	claimMu            sync.Mutex
+	claimQuery         string
 }
 
 // New constructs a client.
@@ -779,8 +782,30 @@ func (c *Client) CancelTask(ctx context.Context, queueName, taskID string) error
 
 // Internal helpers
 
+// A claim belongs to one acquisition, not to the worker or the run's lifetime.
+type runClaim struct {
+	runID string
+	token string
+}
+
+// Worker calls end with the function's closing parenthesis. Append a bound
+// token only for claims acquired through claim_task_with_token.
+func (c runClaim) bind(query string, args ...any) (string, []any) {
+	if c.token != "" {
+		args = append(args, c.token)
+		query = strings.TrimSuffix(query, ")") + fmt.Sprintf(", $%d)", len(args))
+	}
+	return query, args
+}
+
+func (c runClaim) exec(ctx context.Context, db *sql.DB, query string, args ...any) error {
+	query, args = c.bind(query, args...)
+	_, err := db.ExecContext(ctx, query, args...)
+	return mapTaskStateError(err)
+}
+
 type claimedTask struct {
-	RunID      string
+	claim      runClaim
 	TaskID     string
 	TaskName   string
 	Attempt    int
@@ -889,23 +914,19 @@ func (c *Client) resolveSpawn(taskName string, opts SpawnOptions) (string, int, 
 	return validatedQueue, maxAttempts, cancellation, nil
 }
 
-func completeTaskRun(ctx context.Context, db *sql.DB, queueName string, runID string, result any) error {
+func completeTaskRun(ctx context.Context, db *sql.DB, queueName string, claim runClaim, result any) error {
 	raw, err := marshalJSON(result)
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `SELECT absurd.complete_run($1, $2, $3)`, queueName, runID, string(raw))
-	if err != nil {
-		return mapTaskStateError(err)
-	}
-	return nil
+	return claim.exec(ctx, db, `SELECT absurd.complete_run($1, $2, $3)`, queueName, claim.runID, string(raw))
 }
 
-func failTaskRun(ctx context.Context, db *sql.DB, queueName string, runID string, err error) error {
-	return failTaskRunWithTraceback(ctx, db, queueName, runID, fmt.Sprintf("%T", err), err.Error(), debug.Stack())
+func failTaskRun(ctx context.Context, db *sql.DB, queueName string, claim runClaim, err error) error {
+	return failTaskRunWithTraceback(ctx, db, queueName, claim, fmt.Sprintf("%T", err), err.Error(), debug.Stack())
 }
 
-func failTaskRunWithTraceback(ctx context.Context, db *sql.DB, queueName string, runID string, name string, message string, traceback []byte) error {
+func failTaskRunWithTraceback(ctx context.Context, db *sql.DB, queueName string, claim runClaim, name string, message string, traceback []byte) error {
 	serialized, marshalErr := marshalJSON(map[string]any{
 		"name":      name,
 		"message":   message,
@@ -914,11 +935,7 @@ func failTaskRunWithTraceback(ctx context.Context, db *sql.DB, queueName string,
 	if marshalErr != nil {
 		return marshalErr
 	}
-	_, execErr := db.ExecContext(ctx, `SELECT absurd.fail_run($1, $2, $3, $4)`, queueName, runID, string(serialized), nil)
-	if execErr != nil {
-		return mapTaskStateError(execErr)
-	}
-	return nil
+	return claim.exec(ctx, db, `SELECT absurd.fail_run($1, $2, $3, $4)`, queueName, claim.runID, string(serialized), nil)
 }
 
 // Utility functions
@@ -1090,6 +1107,8 @@ func mapTaskStateError(err error) error {
 			return errCancelled
 		case "AB002":
 			return errFailedRun
+		case "AB004":
+			return ErrLostClaim
 		}
 	}
 	return err

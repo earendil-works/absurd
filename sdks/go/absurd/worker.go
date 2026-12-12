@@ -96,22 +96,41 @@ func unknownTaskDeferDelay(runID string) time.Duration {
 	return unknownTaskDeferBaseDelay + jitter
 }
 
-func (c *Client) deferClaimedRun(ctx context.Context, runID string, delay time.Duration) error {
-	_, err := c.db.ExecContext(
-		ctx,
+func (c *Client) deferClaimedRun(ctx context.Context, claim runClaim, delay time.Duration) error {
+	return claim.exec(ctx, c.db,
 		`SELECT absurd.schedule_run($1, $2, absurd.current_time() + make_interval(secs => $3))`,
 		c.queueName,
-		runID,
+		claim.runID,
 		durationSeconds(delay),
 	)
-	return err
+}
+
+func (c *Client) workerClaimQuery(ctx context.Context) (string, error) {
+	c.claimMu.Lock()
+	defer c.claimMu.Unlock()
+	if c.claimQuery == "" {
+		var supported bool
+		if err := c.db.QueryRowContext(ctx, `SELECT to_regprocedure('absurd.claim_task_with_token(text,text,integer,integer)') IS NOT NULL`).Scan(&supported); err != nil {
+			return "", err
+		}
+		const fields = "SELECT run_id, task_id, attempt, task_name, params, headers, wake_event, event_payload, "
+		if supported {
+			c.claimQuery = fields + "claim_token FROM absurd.claim_task_with_token($1, $2, $3, $4)"
+		} else {
+			c.claimQuery = fields + "'' FROM absurd.claim_task($1, $2, $3, $4)"
+		}
+	}
+	return c.claimQuery, nil
 }
 
 func (c *Client) claimTasks(ctx context.Context, options WorkBatchOptions) ([]claimedTask, error) {
 	opts := normalizeWorkBatchOptions(options)
 
-	rows, err := c.db.QueryContext(ctx, `SELECT run_id, task_id, attempt, task_name, params, headers, wake_event, event_payload
-	       FROM absurd.claim_task($1, $2, $3, $4)`, c.queueName, opts.WorkerID, durationSeconds(opts.ClaimTimeout), opts.BatchSize)
+	query, err := c.workerClaimQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.db.QueryContext(ctx, query, c.queueName, opts.WorkerID, durationSeconds(opts.ClaimTimeout), opts.BatchSize)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +143,7 @@ func (c *Client) claimTasks(ctx context.Context, options WorkBatchOptions) ([]cl
 		var wakeEvent *string
 		var eventPayload []byte
 		if err := rows.Scan(
-			&task.RunID,
+			&task.claim.runID,
 			&task.TaskID,
 			&task.Attempt,
 			&task.TaskName,
@@ -132,6 +151,7 @@ func (c *Client) claimTasks(ctx context.Context, options WorkBatchOptions) ([]cl
 			&headers,
 			&wakeEvent,
 			&eventPayload,
+			&task.claim.token,
 		); err != nil {
 			return nil, err
 		}
@@ -231,8 +251,12 @@ func panicDetails(v any) (string, string) {
 	return fmt.Sprintf("%T", v), fmt.Sprintf("panic: %v", v)
 }
 
+func isTerminalTaskStateError(err error) bool {
+	return errors.Is(err, errCancelled) || errors.Is(err, errFailedRun) || errors.Is(err, ErrLostClaim)
+}
+
 func swallowTerminalTaskStateError(err error) error {
-	if errors.Is(err, errCancelled) || errors.Is(err, errFailedRun) {
+	if isTerminalTaskStateError(err) {
 		return nil
 	}
 	return err
@@ -325,29 +349,32 @@ func (c *Client) executeTask(ctx context.Context, task claimedTask, claimTimeout
 			name, message := panicDetails(v)
 			c.logger.Printf("[absurd] task execution panicked: %s", message)
 			err = swallowTerminalTaskStateError(
-				failTaskRunWithTraceback(completionCtx, c.db, c.queueName, task.RunID, name, message, debug.Stack()),
+				failTaskRunWithTraceback(completionCtx, c.db, c.queueName, task.claim, name, message, debug.Stack()),
 			)
 		}
 	}()
 
 	registration, ok := c.getRegistration(task.TaskName)
 	if !ok {
-		delay := unknownTaskDeferDelay(task.RunID)
-		if err := c.deferClaimedRun(completionCtx, task.RunID, delay); err != nil {
+		delay := unknownTaskDeferDelay(task.claim.runID)
+		if err := c.deferClaimedRun(completionCtx, task.claim, delay); err != nil {
+			if isTerminalTaskStateError(err) {
+				return nil
+			}
 			c.logger.Printf("[absurd] failed to defer unknown task %q (%s): %v", task.TaskName, task.TaskID, err)
 			deferErr := fmt.Errorf("failed to defer unknown task %q (%s): %w", task.TaskName, task.TaskID, err)
 			return swallowTerminalTaskStateError(
-				failTaskRun(completionCtx, c.db, c.queueName, task.RunID, deferErr),
+				failTaskRun(completionCtx, c.db, c.queueName, task.claim, deferErr),
 			)
 		}
-		c.logger.Printf("[absurd] claimed unknown task %q (%s); deferred run %s by %s", task.TaskName, task.TaskID, task.RunID, delay)
+		c.logger.Printf("[absurd] claimed unknown task %q (%s); deferred run %s by %s", task.TaskName, task.TaskID, task.claim.runID, delay)
 		return nil
 	}
 	if registration.queueName != c.queueName {
 		err := fmt.Errorf("misconfigured task %q (queue mismatch)", task.TaskName)
 		c.logger.Printf("[absurd] %v", err)
 		return swallowTerminalTaskStateError(
-			failTaskRun(completionCtx, c.db, c.queueName, task.RunID, err),
+			failTaskRun(completionCtx, c.db, c.queueName, task.claim, err),
 		)
 	}
 	taskCtx, err := newTaskContext(ctx, c, registration.queueName, task, effectiveLease, func(d time.Duration) {
@@ -357,7 +384,7 @@ func (c *Client) executeTask(ctx context.Context, task claimedTask, claimTimeout
 		if errors.Is(err, errInvalidTaskHeaders) {
 			c.logger.Printf("[absurd] %v", err)
 			return swallowTerminalTaskStateError(
-				failTaskRun(completionCtx, c.db, c.queueName, task.RunID, err),
+				failTaskRun(completionCtx, c.db, c.queueName, task.claim, err),
 			)
 		}
 		return err
@@ -372,15 +399,15 @@ func (c *Client) executeTask(ctx context.Context, task claimedTask, claimTimeout
 		result, err = execute()
 	}
 	if err != nil {
-		if errors.Is(err, errSuspend) || errors.Is(err, errCancelled) || errors.Is(err, errFailedRun) {
+		if errors.Is(err, errSuspend) || isTerminalTaskStateError(err) {
 			return nil
 		}
 		c.logger.Printf("[absurd] task execution failed: %v", err)
 		return swallowTerminalTaskStateError(
-			failTaskRun(completionCtx, c.db, c.queueName, task.RunID, err),
+			failTaskRun(completionCtx, c.db, c.queueName, task.claim, err),
 		)
 	}
 	return swallowTerminalTaskStateError(
-		completeTaskRun(completionCtx, c.db, c.queueName, task.RunID, result),
+		completeTaskRun(completionCtx, c.db, c.queueName, task.claim, result),
 	)
 }

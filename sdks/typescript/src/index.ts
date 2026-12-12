@@ -72,6 +72,7 @@ export interface RetryTaskOptions {
 
 export interface ClaimedTask {
   run_id: string;
+  claim_token?: string;
   task_id: string;
   task_name: string;
   attempt: number;
@@ -161,6 +162,13 @@ export class FailedTask extends Error {
   constructor() {
     super("Task already failed");
     this.name = "FailedTask";
+  }
+}
+
+export class LostClaimError extends Error {
+  constructor() {
+    super("Worker claim lost");
+    this.name = "LostClaimError";
   }
 }
 
@@ -354,17 +362,6 @@ export class TaskContext {
     );
   }
 
-  private async queryWithTaskStateCheck(
-    sql: string,
-    params: any[],
-  ): Promise<any> {
-    try {
-      return await this.con.query(sql, params);
-    } catch (err: any) {
-      throw mapTaskStateError(err);
-    }
-  }
-
   /**
    * Runs an idempotent step identified by name; caches and reuses its result across retries.
    * @param name Unique checkpoint name for this step.
@@ -481,7 +478,9 @@ export class TaskContext {
     checkpointName: string,
     value: JsonValue,
   ): Promise<void> {
-    await this.queryWithTaskStateCheck(
+    await queryClaim(
+      this.con,
+      this.task,
       `SELECT absurd.set_task_checkpoint_state($1, $2, $3, $4, $5, $6)`,
       [
         this.queueName,
@@ -497,7 +496,9 @@ export class TaskContext {
   }
 
   private async scheduleRunAfter(seconds: number): Promise<void> {
-    await this.con.query(
+    await queryClaim(
+      this.con,
+      this.task,
       `SELECT absurd.schedule_run($1, $2, absurd.current_time() + make_interval(secs => $3::double precision))`,
       [this.queueName, this.task.run_id, seconds],
     );
@@ -539,7 +540,9 @@ export class TaskContext {
       throw new TimeoutError(`Timed out waiting for event "${eventName}"`);
     }
 
-    const result = await this.queryWithTaskStateCheck(
+    const result = await queryClaim(
+      this.con,
+      this.task,
       `SELECT should_suspend, payload
         FROM absurd.await_event($1, $2, $3, $4, $5, $6)`,
       [
@@ -614,7 +617,9 @@ export class TaskContext {
    */
   async heartbeat(seconds?: number): Promise<void> {
     const leaseSeconds = seconds ?? this.claimTimeout;
-    await this.queryWithTaskStateCheck(
+    await queryClaim(
+      this.con,
+      this.task,
       `SELECT absurd.extend_claim($1, $2, $3)`,
       [this.queueName, this.task.run_id, leaseSeconds],
     );
@@ -646,6 +651,7 @@ export class TaskContext {
  */
 export class Absurd {
   private readonly con: Queryable;
+  private claimQuery?: Promise<string>;
   private ownedPool: boolean;
   private readonly queueName: string;
   private readonly defaultMaxAttempts: number;
@@ -1093,12 +1099,25 @@ export class Absurd {
       workerId = "worker",
     } = options ?? {};
 
-    const result = await this.con.query<ClaimedTask>(
-      `SELECT run_id, task_id, attempt, task_name, params, retry_strategy, max_attempts,
-              headers, wake_event, event_payload
-       FROM absurd.claim_task($1, $2, $3, $4)`,
-      [this.queueName, workerId, claimTimeout, count],
-    );
+    this.claimQuery ??= this.con
+      .query<{ supported: boolean }>(
+        "SELECT to_regprocedure('absurd.claim_task_with_token(text,text,integer,integer)') IS NOT NULL AS supported",
+      )
+      .then(({ rows }) =>
+        rows[0].supported
+          ? "SELECT * FROM absurd.claim_task_with_token($1, $2, $3, $4)"
+          : "SELECT * FROM absurd.claim_task($1, $2, $3, $4)",
+      )
+      .catch((err) => {
+        this.claimQuery = undefined;
+        throw err;
+      });
+    const result = await this.con.query<ClaimedTask>(await this.claimQuery, [
+      this.queueName,
+      workerId,
+      claimTimeout,
+      count,
+    ]);
 
     return result.rows;
   }
@@ -1317,20 +1336,20 @@ export class Absurd {
           const deferSeconds = await deferClaimedRun(
             this.con,
             this.queueName,
-            task.run_id,
-            task.run_id,
+            task,
           );
           this.log.warn(
             `claimed unknown task "${task.task_name}" (${task.task_id}); deferred run ${task.run_id} by ${deferSeconds}s`,
           );
           return;
         } catch (deferErr) {
+          if (isTaskStateTerminalError(deferErr)) return;
           this.log.error(
             `failed to defer unknown task "${task.task_name}" (${task.task_id}); failing run`,
             deferErr,
           );
           try {
-            await failTaskRun(this.con, this.queueName, task.run_id, deferErr);
+            await failTaskRun(this.con, this.queueName, task, deferErr);
           } catch (failErr) {
             if (isTaskStateTerminalError(failErr)) {
               return;
@@ -1345,7 +1364,7 @@ export class Absurd {
 
       const execute = async () => {
         const result = await registration.handler(task.params, ctx);
-        await completeTaskRun(this.con, this.queueName, task.run_id, result);
+        await completeTaskRun(this.con, this.queueName, task, result);
       };
 
       if (this.hooks.wrapTaskExecution) {
@@ -1354,17 +1373,13 @@ export class Absurd {
         await execute();
       }
     } catch (err) {
-      if (
-        err instanceof SuspendTask ||
-        err instanceof CancelledTask ||
-        err instanceof FailedTask
-      ) {
+      if (err instanceof SuspendTask || isTaskStateTerminalError(err)) {
         // Task suspended or cancelled (sleep or await), don't complete or fail
         return;
       }
       this.log.error("[absurd] task execution failed:", err);
       try {
-        await failTaskRun(this.con, this.queueName, task.run_id, err);
+        await failTaskRun(this.con, this.queueName, task, err);
       } catch (failErr) {
         if (isTaskStateTerminalError(failErr)) {
           return;
@@ -1419,60 +1434,78 @@ function mapTaskStateError(err: any): Error {
   if (err?.code === "AB002") {
     return new FailedTask();
   }
+  if (err?.code === "AB004") {
+    return new LostClaimError();
+  }
   return err;
 }
 
 function isTaskStateTerminalError(err: unknown): boolean {
-  return err instanceof CancelledTask || err instanceof FailedTask;
+  return (
+    err instanceof CancelledTask ||
+    err instanceof FailedTask ||
+    err instanceof LostClaimError
+  );
 }
 
-async function completeTaskRun(
+// Only a claim acquired with a token may use the fenced overloads.
+async function queryClaim(
   con: Queryable,
-  queueName: string,
-  runID: string,
-  result?: any,
-): Promise<void> {
+  task: ClaimedTask,
+  sql: string,
+  params: unknown[],
+) {
+  if (task.claim_token != null) {
+    params.push(task.claim_token);
+    sql = sql.slice(0, -1) + ", $" + params.length + ")";
+  }
   try {
-    await con.query(`SELECT absurd.complete_run($1, $2, $3)`, [
-      queueName,
-      runID,
-      JSON.stringify(result ?? null),
-    ]);
+    return await con.query(sql, params);
   } catch (err) {
     throw mapTaskStateError(err);
   }
 }
 
+async function completeTaskRun(
+  con: Queryable,
+  queueName: string,
+  task: ClaimedTask,
+  result?: any,
+): Promise<void> {
+  await queryClaim(con, task, `SELECT absurd.complete_run($1, $2, $3)`, [
+    queueName,
+    task.run_id,
+    JSON.stringify(result ?? null),
+  ]);
+}
+
 async function failTaskRun(
   con: Queryable,
   queueName: string,
-  runID: string,
+  task: ClaimedTask,
   err: unknown,
 ): Promise<void> {
-  try {
-    await con.query(`SELECT absurd.fail_run($1, $2, $3, $4)`, [
-      queueName,
-      runID,
-      JSON.stringify(serializeError(err)),
-      null,
-    ]);
-  } catch (execErr) {
-    throw mapTaskStateError(execErr);
-  }
+  await queryClaim(con, task, `SELECT absurd.fail_run($1, $2, $3, $4)`, [
+    queueName,
+    task.run_id,
+    JSON.stringify(serializeError(err)),
+    null,
+  ]);
 }
 
 async function deferClaimedRun(
   con: Queryable,
   queueName: string,
-  runID: string,
-  jitterSeed: string,
+  task: ClaimedTask,
 ): Promise<number> {
   const deferSeconds =
     UNKNOWN_TASK_DEFER_BASE_SECONDS +
-    deterministicJitterSeconds(jitterSeed, UNKNOWN_TASK_DEFER_JITTER_SECONDS);
-  await con.query(
+    deterministicJitterSeconds(task.run_id, UNKNOWN_TASK_DEFER_JITTER_SECONDS);
+  await queryClaim(
+    con,
+    task,
     `SELECT absurd.schedule_run($1, $2, absurd.current_time() + make_interval(secs => $3))`,
-    [queueName, runID, deferSeconds],
+    [queueName, task.run_id, deferSeconds],
   );
   return deferSeconds;
 }

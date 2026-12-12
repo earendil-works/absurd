@@ -20,7 +20,7 @@ type TaskContext struct {
 	client       *Client
 	queueName    string
 	taskID       string
-	runID        string
+	claim        runClaim
 	taskName     string
 	attempt      int
 	claimTimeout time.Duration
@@ -49,7 +49,7 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 		client:          client,
 		queueName:       queueName,
 		taskID:          task.TaskID,
-		runID:           task.RunID,
+		claim:           task.claim,
 		taskName:        task.TaskName,
 		attempt:         task.Attempt,
 		claimTimeout:    effectiveLease,
@@ -64,7 +64,7 @@ func newTaskContext(parent context.Context, client *Client, queueName string, ta
 	taskCtx.Context = context.WithValue(parent, taskContextKey{}, taskCtx)
 
 	rows, err := client.db.QueryContext(taskCtx, `SELECT checkpoint_name, state
-       FROM absurd.get_task_checkpoint_states($1, $2, $3)`, queueName, task.TaskID, task.RunID)
+       FROM absurd.get_task_checkpoint_states($1, $2, $3)`, queueName, task.TaskID, task.claim.runID)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +104,7 @@ func decodeTaskHeaders(raw json.RawMessage) (map[string]any, error) {
 }
 
 func (t *TaskContext) TaskID() string    { return t.taskID }
-func (t *TaskContext) RunID() string     { return t.runID }
+func (t *TaskContext) RunID() string     { return t.claim.runID }
 func (t *TaskContext) TaskName() string  { return t.taskName }
 func (t *TaskContext) QueueName() string { return t.queueName }
 func (t *TaskContext) Attempt() int      { return t.attempt }
@@ -187,16 +187,16 @@ func (t *TaskContext) persistCheckpoint(ctx context.Context, checkpointName stri
 	if err != nil {
 		return err
 	}
-	_, err = t.client.db.ExecContext(ctx, `SELECT absurd.set_task_checkpoint_state($1, $2, $3, $4, $5, $6)`,
+	err = t.claim.exec(ctx, t.client.db, `SELECT absurd.set_task_checkpoint_state($1, $2, $3, $4, $5, $6)`,
 		t.queueName,
 		t.taskID,
 		checkpointName,
 		string(raw),
-		t.runID,
+		t.claim.runID,
 		durationSecondsOrDefault(t.claimTimeout, defaultClaimTimeout),
 	)
 	if err != nil {
-		return mapTaskStateError(err)
+		return err
 	}
 	t.notifyLeaseExtended(t.claimTimeout)
 	t.mu.Lock()
@@ -206,20 +206,19 @@ func (t *TaskContext) persistCheckpoint(ctx context.Context, checkpointName stri
 }
 
 func (t *TaskContext) scheduleRunAfter(ctx context.Context, d time.Duration) error {
-	_, err := t.client.db.ExecContext(ctx,
+	return t.claim.exec(ctx, t.client.db,
 		`SELECT absurd.schedule_run($1, $2, absurd.current_time() + make_interval(secs => $3::double precision))`,
 		t.queueName,
-		t.runID,
+		t.claim.runID,
 		d.Seconds(),
 	)
-	return err
 }
 
 func (t *TaskContext) heartbeat(ctx context.Context, d time.Duration) error {
 	lease := normalizeLeaseDuration(d, t.claimTimeout)
-	_, err := t.client.db.ExecContext(ctx, `SELECT absurd.extend_claim($1, $2, $3)`, t.queueName, t.runID, durationSeconds(lease))
+	err := t.claim.exec(ctx, t.client.db, `SELECT absurd.extend_claim($1, $2, $3)`, t.queueName, t.claim.runID, durationSeconds(lease))
 	if err != nil {
-		return mapTaskStateError(err)
+		return err
 	}
 	t.notifyLeaseExtended(lease)
 	return nil
@@ -393,15 +392,16 @@ func AwaitEvent[T any](ctx context.Context, eventName string, options ...AwaitEv
 	} else if opts.Timeout < 0 {
 		timeoutSeconds = 0
 	}
-	row := task.client.db.QueryRowContext(ctx, `SELECT should_suspend, payload
+	query, args := task.claim.bind(`SELECT should_suspend, payload
         FROM absurd.await_event($1, $2, $3, $4, $5, $6)`,
 		task.queueName,
 		task.taskID,
-		task.runID,
+		task.claim.runID,
 		checkpointName,
 		eventName,
 		timeoutSeconds,
 	)
+	row := task.client.db.QueryRowContext(ctx, query, args...)
 	var shouldSuspend bool
 	var payload []byte
 	if err := row.Scan(&shouldSuspend, &payload); err != nil {

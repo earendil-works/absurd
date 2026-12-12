@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -56,6 +58,44 @@ def _create_running_task(db_dsn, queue, *, options=None):
         assert claim_row[0] == run_id
 
     return task_id, run_id
+
+
+def test_checkpoint_rechecks_claim_after_waiting_for_retry(db_dsn):
+    queue = "checkpoint_claim_race"
+    task, run = _create_running_task(db_dsn, queue, options={"max_attempts": 2})
+
+    def checkpoint():
+        with psycopg.connect(db_dsn, autocommit=True) as conn:
+            _set_application_name(conn, queue)
+            conn.execute("set statement_timeout = '10s'")
+            conn.execute(
+                "select absurd.set_task_checkpoint_state(%s, %s, 'step', '42', %s, 60)",
+                (queue, task, run),
+            )
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        psycopg.connect(db_dsn, autocommit=True) as conn,
+    ):
+        with conn.transaction():
+            conn.execute(
+                "select set_config('absurd.fake_now', (clock_timestamp() + interval '2 minutes')::text, true)"
+            )
+            retry = conn.execute(
+                "select run_id from absurd.claim_task_with_token(%s, 'next')", (queue,)
+            ).fetchone()
+            assert retry and retry[0] != run
+            # The stale worker still sees a running run until this transaction
+            # commits. Its checkpoint must block and recheck under the row lock.
+            pending = pool.submit(checkpoint)
+            _wait_for_lock_wait(db_dsn, queue)
+        with pytest.raises(psycopg.Error) as exc:
+            pending.result(timeout=5)
+        assert exc.value.sqlstate == "AB002"
+        assert conn.execute(
+            "select count(*) from absurd.c_checkpoint_claim_race"
+        ).fetchone() == (0,)
+        conn.execute("select absurd.drop_queue(%s)", (queue,))
 
 
 def test_cancel_and_complete_run_do_not_deadlock(db_dsn):

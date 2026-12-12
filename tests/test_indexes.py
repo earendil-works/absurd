@@ -54,6 +54,8 @@ def test_lease_expiry_scan_uses_claim_expiry_index(client):
             where state = 'running'
               and claim_expires_at is not null
               and claim_expires_at <= %s
+            order by claim_expires_at, run_id
+            limit 1
             for update skip locked
             """
         ).format(r=client.get_table("r", queue)),

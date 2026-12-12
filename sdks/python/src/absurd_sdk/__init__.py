@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import socket
+import threading
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,7 @@ from typing import (
     cast,
     overload,
 )
+from uuid import UUID
 
 from psycopg import AsyncConnection, Connection
 from psycopg.rows import dict_row
@@ -46,6 +48,7 @@ __all__ = [
     "SuspendTask",
     "CancelledTask",
     "FailedTask",
+    "LostClaimError",
     "TimeoutError",
     "RetryStrategy",
     "CancellationPolicy",
@@ -152,7 +155,11 @@ class QueuePolicy(TypedDict):
     detach_min_age: timedelta
 
 
-class ClaimedTask(TypedDict):
+class _ClaimFields(TypedDict, total=False):
+    claim_token: UUID
+
+
+class ClaimedTask(_ClaimFields):
     """A claimed task from the queue"""
 
     run_id: str
@@ -290,12 +297,20 @@ class SuspendTask(Exception):
     """Internal exception thrown to suspend a run."""
 
 
-class CancelledTask(Exception):
+class _TerminalRunError(Exception):
+    """Stop this execution without attempting to fail the run."""
+
+
+class CancelledTask(_TerminalRunError):
     """Internal exception thrown when a task is cancelled."""
 
 
-class FailedTask(Exception):
+class FailedTask(_TerminalRunError):
     """Internal exception thrown when the current run has already failed."""
+
+
+class LostClaimError(_TerminalRunError):
+    """Another claim has superseded this worker's claim."""
 
 
 class TimeoutError(Exception):
@@ -312,6 +327,8 @@ def _task_state_exception_handling() -> Generator[None, None, None]:
             raise CancelledTask() from err
         if code == "AB002":
             raise FailedTask() from err
+        if code == "AB004":
+            raise LostClaimError() from err
         raise
 
 
@@ -355,33 +372,51 @@ def _serialize_error(err: Any) -> JsonObject:
     return {"message": str(err)}
 
 
+_CLAIM_PROBE = "SELECT to_regprocedure('absurd.claim_task_with_token(text,text,integer,integer)') IS NOT NULL AS supported"
+_CLAIM_LEGACY = "SELECT * FROM absurd.claim_task(%s, %s, %s, %s)"
+_CLAIM_FENCED = "SELECT * FROM absurd.claim_task_with_token(%s, %s, %s, %s)"
+
+
+def _execute_claim(cursor: Any, task: ClaimedTask, query: str, params: tuple) -> Any:
+    """Bind the final token argument only for calls on a fenced claim."""
+    token = task.get("claim_token")
+    if token is not None:
+        query = query.removesuffix(")") + ", %s)"
+        params = (*params, token)
+    return cursor.execute(query, params)
+
+
 def _complete_task_run(
     conn: Connection[Any],
     queue_name: str,
-    run_id: str,
+    task: ClaimedTask,
     result: Optional[JsonValue],
     codec: _JsonCodec = _JsonCodec(),
 ) -> None:
     with _task_state_exception_handling():
-        conn.cursor().execute(
+        _execute_claim(
+            conn.cursor(),
+            task,
             "SELECT absurd.complete_run(%s, %s, %s)",
-            (queue_name, run_id, codec.dumps(result)),
+            (queue_name, task["run_id"], codec.dumps(result)),
         )
 
 
 def _fail_task_run(
     conn: Connection[Any],
     queue_name: str,
-    run_id: str,
+    task: ClaimedTask,
     err: Any,
     retry_at: Optional[datetime] = None,
 ) -> None:
     with _task_state_exception_handling():
-        conn.cursor().execute(
+        _execute_claim(
+            conn.cursor(),
+            task,
             "SELECT absurd.fail_run(%s, %s, %s, %s)",
             (
                 queue_name,
-                run_id,
+                task["run_id"],
                 json.dumps(_serialize_error(err)),
                 retry_at,
             ),
@@ -391,30 +426,34 @@ def _fail_task_run(
 async def _complete_task_run_async(
     conn,
     queue_name,
-    run_id,
+    task,
     result,
     codec: _JsonCodec = _JsonCodec(),
 ) -> None:
     with _task_state_exception_handling():
-        await conn.cursor().execute(
+        await _execute_claim(
+            conn.cursor(),
+            task,
             "SELECT absurd.complete_run(%s, %s, %s)",
-            (queue_name, run_id, codec.dumps(result)),
+            (queue_name, task["run_id"], codec.dumps(result)),
         )
 
 
 async def _fail_task_run_async(
     conn: AsyncConnection[Any],
     queue_name: str,
-    run_id: str,
+    task: ClaimedTask,
     err: Any,
     retry_at: Optional[datetime] = None,
 ) -> None:
     with _task_state_exception_handling():
-        await conn.cursor().execute(
+        await _execute_claim(
+            conn.cursor(),
+            task,
             "SELECT absurd.fail_run(%s, %s, %s, %s)",
             (
                 queue_name,
-                run_id,
+                task["run_id"],
                 json.dumps(_serialize_error(err)),
                 retry_at,
             ),
@@ -875,7 +914,9 @@ class TaskContext:
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
         with _task_state_exception_handling():
-            cursor.execute(
+            _execute_claim(
+                cursor,
+                self._task,
                 """SELECT should_suspend, payload
                    FROM absurd.await_event(%s, %s, %s, %s, %s, %s)""",
                 (
@@ -957,7 +998,9 @@ class TaskContext:
         """Extend the current run's lease by the given seconds"""
         cursor = self._conn.cursor()
         with _task_state_exception_handling():
-            cursor.execute(
+            _execute_claim(
+                cursor,
+                self._task,
                 "SELECT absurd.extend_claim(%s, %s, %s)",
                 (
                     self._queue_name,
@@ -997,7 +1040,9 @@ class TaskContext:
         """Persist a checkpoint value"""
         cursor = self._conn.cursor()
         with _task_state_exception_handling():
-            cursor.execute(
+            _execute_claim(
+                cursor,
+                self._task,
                 "SELECT absurd.set_task_checkpoint_state(%s, %s, %s, %s, %s, %s)",
                 (
                     self._queue_name,
@@ -1013,10 +1058,13 @@ class TaskContext:
     def _schedule_run_after(self, seconds: float) -> None:
         """Schedule a run to wake after a duration in seconds."""
         cursor = self._conn.cursor()
-        cursor.execute(
-            "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::double precision))",
-            (self._queue_name, self._task["run_id"], seconds),
-        )
+        with _task_state_exception_handling():
+            _execute_claim(
+                cursor,
+                self._task,
+                "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::double precision))",
+                (self._queue_name, self._task["run_id"], seconds),
+            )
 
 
 class AsyncTaskContext:
@@ -1143,7 +1191,9 @@ class AsyncTaskContext:
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
         with _task_state_exception_handling():
-            await cursor.execute(
+            await _execute_claim(
+                cursor,
+                self._task,
                 """SELECT should_suspend, payload
                    FROM absurd.await_event(%s, %s, %s, %s, %s, %s)""",
                 (
@@ -1227,7 +1277,9 @@ class AsyncTaskContext:
         """Extend the current run's lease by the given seconds"""
         cursor = self._conn.cursor()
         with _task_state_exception_handling():
-            await cursor.execute(
+            await _execute_claim(
+                cursor,
+                self._task,
                 "SELECT absurd.extend_claim(%s, %s, %s)",
                 (
                     self._queue_name,
@@ -1269,7 +1321,9 @@ class AsyncTaskContext:
         """Persist a checkpoint value"""
         cursor = self._conn.cursor()
         with _task_state_exception_handling():
-            await cursor.execute(
+            await _execute_claim(
+                cursor,
+                self._task,
                 "SELECT absurd.set_task_checkpoint_state(%s, %s, %s, %s, %s, %s)",
                 (
                     self._queue_name,
@@ -1285,10 +1339,13 @@ class AsyncTaskContext:
     async def _schedule_run_after(self, seconds: float) -> None:
         """Schedule a run to wake after a duration in seconds."""
         cursor = self._conn.cursor()
-        await cursor.execute(
-            "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::double precision))",
-            (self._queue_name, self._task["run_id"], seconds),
-        )
+        with _task_state_exception_handling():
+            await _execute_claim(
+                cursor,
+                self._task,
+                "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::double precision))",
+                (self._queue_name, self._task["run_id"], seconds),
+            )
 
 
 class _AbsurdBase:
@@ -1305,6 +1362,7 @@ class _AbsurdBase:
         self._default_max_attempts = default_max_attempts
         self._hooks: AbsurdHooks = hooks if hooks is not None else {}
         self._codec = _JsonCodec(json_module)
+        self._claim_query: Optional[str] = None
 
         self._registry: Dict[str, Dict[str, Any]] = {}
         self._worker_running = False
@@ -1414,6 +1472,7 @@ class Absurd(_AbsurdBase):
             self._conn = conn_or_url
             self._owned_conn = False
         super().__init__(validated_queue_name, default_max_attempts, hooks, json_module)
+        self._claim_lock = threading.Lock()
 
     def register_task(
         self,
@@ -1701,10 +1760,16 @@ class Absurd(_AbsurdBase):
         """Claim up to batch_size tasks from the queue"""
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
+        if self._claim_query is None:
+            with self._claim_lock:
+                if self._claim_query is None:
+                    cursor.execute(_CLAIM_PROBE)
+                    row = cursor.fetchone()
+                    self._claim_query = (
+                        _CLAIM_FENCED if row["supported"] else _CLAIM_LEGACY
+                    )
         cursor.execute(
-            """SELECT run_id, task_id, attempt, task_name, params, retry_strategy, max_attempts,
-                      headers, wake_event, event_payload
-               FROM absurd.claim_task(%s, %s, %s, %s)""",
+            self._claim_query,
             (self._queue_name, worker_id, claim_timeout, batch_size),
         )
         return cursor.fetchall()  # type: ignore
@@ -1835,20 +1900,25 @@ class Absurd(_AbsurdBase):
                         _UNKNOWN_TASK_DEFER_JITTER_SECONDS + 1
                     )
                     defer_seconds = defer_seconds + jitter
-                self._conn.cursor().execute(
-                    "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::int))",
-                    (self._queue_name, task["run_id"], defer_seconds),
-                )
+                with _task_state_exception_handling():
+                    _execute_claim(
+                        self._conn.cursor(),
+                        task,
+                        "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::int))",
+                        (self._queue_name, task["run_id"], defer_seconds),
+                    )
+                return
+            except _TerminalRunError:
                 return
             except Exception as defer_err:
                 try:
                     _fail_task_run(
                         self._conn,
                         self._queue_name,
-                        task["run_id"],
+                        task,
                         defer_err,
                     )
-                except (CancelledTask, FailedTask):
+                except _TerminalRunError:
                     pass
                 return
 
@@ -1859,10 +1929,10 @@ class Absurd(_AbsurdBase):
                 _fail_task_run(
                     self._conn,
                     self._queue_name,
-                    task["run_id"],
+                    task,
                     Exception("Misconfigured task (queue mismatch)"),
                 )
-            except (CancelledTask, FailedTask):
+            except _TerminalRunError:
                 pass
             return
 
@@ -1888,15 +1958,13 @@ class Absurd(_AbsurdBase):
                 )
             else:
                 result = cast(JsonValue, registration["handler"](task["params"], ctx))
-            _complete_task_run(
-                self._conn, queue_name, task["run_id"], result, self._codec
-            )
-        except (SuspendTask, CancelledTask, FailedTask):
+            _complete_task_run(self._conn, queue_name, task, result, self._codec)
+        except (SuspendTask, _TerminalRunError):
             pass
         except Exception as err:
             try:
-                _fail_task_run(self._conn, queue_name, task["run_id"], err)
-            except (CancelledTask, FailedTask):
+                _fail_task_run(self._conn, queue_name, task, err)
+            except _TerminalRunError:
                 pass
         finally:
             _current_task_context.reset(token)
@@ -1925,6 +1993,7 @@ class AsyncAbsurd(_AbsurdBase):
             self._conn_string = None
             self._owned_conn = False
         super().__init__(queue_name, default_max_attempts, hooks, json_module)
+        self._claim_lock = asyncio.Lock()
 
     def register_task(
         self,
@@ -2263,10 +2332,16 @@ class AsyncAbsurd(_AbsurdBase):
         assert self._conn is not None
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
+        if self._claim_query is None:
+            async with self._claim_lock:
+                if self._claim_query is None:
+                    await cursor.execute(_CLAIM_PROBE)
+                    row = await cursor.fetchone()
+                    self._claim_query = (
+                        _CLAIM_FENCED if row["supported"] else _CLAIM_LEGACY
+                    )
         await cursor.execute(
-            """SELECT run_id, task_id, attempt, task_name, params, retry_strategy, max_attempts,
-                      headers, wake_event, event_payload
-               FROM absurd.claim_task(%s, %s, %s, %s)""",
+            self._claim_query,
             (self._queue_name, worker_id, claim_timeout, batch_size),
         )
         return await cursor.fetchall()  # type: ignore
@@ -2402,20 +2477,25 @@ class AsyncAbsurd(_AbsurdBase):
                         _UNKNOWN_TASK_DEFER_JITTER_SECONDS + 1
                     )
                     defer_seconds = defer_seconds + jitter
-                await self._conn.cursor().execute(
-                    "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::int))",
-                    (self._queue_name, task["run_id"], defer_seconds),
-                )
+                with _task_state_exception_handling():
+                    await _execute_claim(
+                        self._conn.cursor(),
+                        task,
+                        "SELECT absurd.schedule_run(%s, %s, absurd.current_time() + make_interval(secs => %s::int))",
+                        (self._queue_name, task["run_id"], defer_seconds),
+                    )
+                return
+            except _TerminalRunError:
                 return
             except Exception as defer_err:
                 try:
                     await _fail_task_run_async(
                         self._conn,
                         self._queue_name,
-                        task["run_id"],
+                        task,
                         defer_err,
                     )
-                except (CancelledTask, FailedTask):
+                except _TerminalRunError:
                     pass
                 return
 
@@ -2426,10 +2506,10 @@ class AsyncAbsurd(_AbsurdBase):
                 await _fail_task_run_async(
                     self._conn,
                     self._queue_name,
-                    task["run_id"],
+                    task,
                     Exception("Misconfigured task (queue mismatch)"),
                 )
-            except (CancelledTask, FailedTask):
+            except _TerminalRunError:
                 pass
             return
 
@@ -2458,19 +2538,19 @@ class AsyncAbsurd(_AbsurdBase):
                     JsonValue, await registration["handler"](task["params"], ctx)
                 )
             await _complete_task_run_async(
-                self._conn, queue_name, task["run_id"], result, self._codec
+                self._conn, queue_name, task, result, self._codec
             )
-        except (SuspendTask, CancelledTask, FailedTask):
+        except (SuspendTask, _TerminalRunError):
             pass
         except Exception as err:
             try:
                 await _fail_task_run_async(
                     self._conn,
                     queue_name,
-                    task["run_id"],
+                    task,
                     err,
                 )
-            except (CancelledTask, FailedTask):
+            except _TerminalRunError:
                 pass
         finally:
             _current_task_context.reset(token)

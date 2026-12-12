@@ -351,11 +351,12 @@ describe("Retry and cancellation", () => {
     });
     expect(claim.run_id).toBe(runID);
 
-    await ctx.pool.query(`SELECT absurd.fail_run($1, $2, $3, $4)`, [
+    await ctx.pool.query(`SELECT absurd.fail_run($1, $2, $3, $4, $5)`, [
       ctx.queueName,
       claim.run_id,
       JSON.stringify({ name: "$ClaimTimeout", message: "timeout" }),
       null,
+      claim.claim_token,
     ]);
 
     await absurd.executeTask(claim, 60);
@@ -382,11 +383,12 @@ describe("Retry and cancellation", () => {
     });
     expect(claim.run_id).toBe(runID);
 
-    await ctx.pool.query(`SELECT absurd.fail_run($1, $2, $3, $4)`, [
+    await ctx.pool.query(`SELECT absurd.fail_run($1, $2, $3, $4, $5)`, [
       ctx.queueName,
       claim.run_id,
       JSON.stringify({ name: "$ClaimTimeout", message: "timeout" }),
       null,
+      claim.claim_token,
     ]);
 
     await absurd.executeTask(claim, 60);
@@ -413,11 +415,12 @@ describe("Retry and cancellation", () => {
     });
     expect(claim.run_id).toBe(runID);
 
-    await ctx.pool.query(`SELECT absurd.fail_run($1, $2, $3, $4)`, [
+    await ctx.pool.query(`SELECT absurd.fail_run($1, $2, $3, $4, $5)`, [
       ctx.queueName,
       claim.run_id,
       JSON.stringify({ name: "$ClaimTimeout", message: "timeout" }),
       null,
+      claim.claim_token,
     ]);
 
     await absurd.executeTask(claim, 60);
@@ -582,13 +585,14 @@ describe("Retry and cancellation", () => {
       claimTimeout: 60,
     });
 
-    await ctx.pool.query(`SELECT absurd.await_event($1, $2, $3, $4, $5, $6)`, [
+    await ctx.pool.query(`SELECT absurd.await_event($1, $2, $3, $4, $5, $6, $7)`, [
       ctx.queueName,
       taskID,
       claim.run_id,
       "wait-step",
       eventName,
       300,
+      claim.claim_token,
     ]);
 
     const sleepingTask = await ctx.getTask(taskID);

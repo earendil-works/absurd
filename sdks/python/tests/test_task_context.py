@@ -5,7 +5,13 @@ from typing import cast
 import pytest
 from psycopg import sql
 
-from absurd_sdk import Absurd, JsonObject, SuspendTask, _create_task_context
+from absurd_sdk import (
+    Absurd,
+    JsonObject,
+    LostClaimError,
+    SuspendTask,
+    _create_task_context,
+)
 
 
 def _fetch_checkpoint(conn, queue, task_id, checkpoint_name):
@@ -56,8 +62,8 @@ def test_step_persists_and_reuses_checkpoints(conn, queue_name):
     assert calls == ["called"]
 
     conn.execute(
-        "SELECT absurd.complete_run(%s, %s, %s)",
-        (queue, task["run_id"], json.dumps({"status": "done"})),
+        "SELECT absurd.complete_run(%s, %s, %s, %s)",
+        (queue, task["run_id"], json.dumps({"status": "done"}), task["claim_token"]),
     )
 
 
@@ -87,6 +93,38 @@ def test_sleep_for_schedules_future_run(conn, queue_name):
     assert abs((available_at - scheduled_wake).total_seconds()) < 1
 
 
+def test_claim_protocol_is_cached_per_client(conn, queue_name):
+    queue = queue_name("upgrade")
+    client = Absurd(conn, queue_name=queue)
+    client.create_queue()
+
+    @client.register_task("echo")
+    def echo(params, ctx):
+        ctx.heartbeat()
+        return ctx.step("echo", lambda: params)
+
+    # Hide the capability for the first poll, without affecting other sessions.
+    with conn.transaction(force_rollback=True):
+        conn.execute(
+            "alter function absurd.claim_task_with_token(text, text, integer, integer) "
+            "rename to hidden_claim_task"
+        )
+        assert client.claim_tasks() == []
+
+    spawned = client.spawn("echo", 42)
+    legacy = client.claim_tasks()[0]
+    assert "claim_token" not in legacy
+    client._execute_task(legacy, 60)
+    assert client.fetch_task_result(spawned["task_id"]).result == 42
+
+    client.spawn("echo", 43)
+    current = Absurd(conn, queue_name=queue).claim_tasks()[0]
+    assert current["claim_token"] is not None
+    # Dispatch follows the claim, even when passed to a legacy-mode client.
+    client._execute_task(current, 60)
+    assert client.fetch_task_result(current["task_id"]).result == 43
+
+
 def test_await_event_flow(conn, queue_name):
     queue = queue_name("events")
     client = Absurd(conn, queue_name=queue)
@@ -110,6 +148,11 @@ def test_await_event_flow(conn, queue_name):
     client.emit_event(event_name, payload, queue_name=queue)
 
     replay = client.claim_tasks(worker_id="worker")[0]
+    assert replay["run_id"] == task["run_id"]
+    assert replay["claim_token"] != task["claim_token"]
+    with pytest.raises(LostClaimError):
+        ctx.heartbeat()
+
     resumed_ctx = _create_task_context(
         replay["task_id"], conn, queue, replay, claim_timeout=120
     )
@@ -119,6 +162,11 @@ def test_await_event_flow(conn, queue_name):
     assert _fetch_checkpoint(conn, queue, replay["task_id"], "wait") == payload
 
     conn.execute(
-        "SELECT absurd.complete_run(%s, %s, %s)",
-        (queue, replay["run_id"], json.dumps({"status": "done"})),
+        "SELECT absurd.complete_run(%s, %s, %s, %s)",
+        (
+            queue,
+            replay["run_id"],
+            json.dumps({"status": "done"}),
+            replay["claim_token"],
+        ),
     )

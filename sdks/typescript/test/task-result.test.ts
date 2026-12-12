@@ -35,10 +35,11 @@ describe("Task result APIs", () => {
       state: "running",
     });
 
-    await ctx.pool.query(`SELECT absurd.complete_run($1, $2, $3)`, [
+    await ctx.pool.query(`SELECT absurd.complete_run($1, $2, $3, $4)`, [
       ctx.queueName,
       claim.run_id,
       JSON.stringify({ ok: true }),
+      claim.claim_token,
     ]);
 
     expect(await absurd.fetchTaskResult(spawned.taskID)).toEqual({

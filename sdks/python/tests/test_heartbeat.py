@@ -96,12 +96,13 @@ def test_sync_heartbeat_on_failed_run_raises_failed_task(conn, queue_name):
     task = client.claim_tasks(worker_id="worker", claim_timeout=60)[0]
 
     conn.execute(
-        "SELECT absurd.fail_run(%s, %s, %s, %s)",
+        "SELECT absurd.fail_run(%s, %s, %s, %s, %s)",
         (
             queue,
             task["run_id"],
             json.dumps({"name": "$ClaimTimeout", "message": "timeout"}),
             None,
+            task["claim_token"],
         ),
     )
 
@@ -128,12 +129,13 @@ def test_sync_execute_task_swallows_failed_task_checkpoint(conn, queue_name):
     task = client.claim_tasks(worker_id="worker", claim_timeout=60)[0]
 
     conn.execute(
-        "SELECT absurd.fail_run(%s, %s, %s, %s)",
+        "SELECT absurd.fail_run(%s, %s, %s, %s, %s)",
         (
             queue,
             task["run_id"],
             json.dumps({"name": "$ClaimTimeout", "message": "timeout"}),
             None,
+            task["claim_token"],
         ),
     )
 
@@ -168,12 +170,13 @@ def test_async_heartbeat_on_failed_run_raises_failed_task(db_dsn, queue_name):
 
         assert client._conn is not None
         await client._conn.execute(
-            "SELECT absurd.fail_run(%s, %s, %s, %s)",
+            "SELECT absurd.fail_run(%s, %s, %s, %s, %s)",
             (
                 queue,
                 task["run_id"],
                 json.dumps({"name": "$ClaimTimeout", "message": "timeout"}),
                 None,
+                task["claim_token"],
             ),
         )
 

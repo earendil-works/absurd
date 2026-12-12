@@ -251,6 +251,28 @@ can pick it up.  That means brief overlapping execution is possible, so tasks
 should make observable progress well within the claim timeout and leave ample
 headroom.
 
+Each claim gets a new token, even if the same worker resumes the same run
+after a sleep or event. Postgres checks that token when the worker writes a
+checkpoint, extends a lease, suspends, completes, or fails the run. Expiration
+alone does not revoke a claim: a late worker can still finish until another
+worker processes the timeout. Claim checks do not protect external side
+effects, so steps that perform them should still be idempotent.
+
+### Rolling upgrades
+
+Workers check for `absurd.claim_task_with_token` on their first poll. Older
+SDKs and workers started against older schemas continue to use legacy claims.
+You can upgrade the database or the SDKs first. After both upgrades, restart
+clients that polled the old schema to enable claim checks throughout the fleet.
+
+If you claim tasks manually and use SQL to finish them, pass the returned
+`claim_token` as the last argument to the run mutation. For example, use
+`absurd.complete_run(queue, run_id, result, claim_token)`. A stale token or
+a tokenless write to a fenced run raises `AB004`. Stop that execution rather
+than retrying the write without a token.
+
+### Retry strategies
+
 Retry strategies can be `fixed`, `exponential`, or `none`:
 
 === "TypeScript"

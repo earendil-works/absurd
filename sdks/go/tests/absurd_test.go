@@ -387,6 +387,39 @@ func TestQuickstartStyleAwaitEventFlow(t *testing.T) {
 	}
 }
 
+func TestSameWorkerCannotReuseClaimAfterResume(t *testing.T) {
+	queue := randomQueueName("go_claim")
+	client := newTestClient(t, queue)
+	ctx := context.Background()
+	var previous context.Context
+	var staleErr error
+	client.MustRegister(absurd.Task("wait", func(ctx context.Context, _ int) (bool, error) {
+		if previous == nil {
+			previous = context.WithoutCancel(ctx)
+		} else {
+			staleErr = absurd.Heartbeat(previous, time.Minute)
+		}
+		return absurd.AwaitEvent[bool](ctx, "ready")
+	}))
+
+	if _, err := client.Spawn(ctx, "wait", 1); err != nil {
+		t.Fatal(err)
+	}
+	opts := absurd.WorkBatchOptions{WorkerID: "same"}
+	if err := client.WorkBatch(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EmitEvent(ctx, queue, "ready", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.WorkBatch(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(staleErr, absurd.ErrLostClaim) {
+		t.Fatalf("expected stale heartbeat to lose its claim, got %v", staleErr)
+	}
+}
+
 func TestRunWorkerAndAwaitTaskResult(t *testing.T) {
 	queue := randomQueueName("go_worker")
 	client := newTestClient(t, queue)

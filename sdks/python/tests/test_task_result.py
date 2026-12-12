@@ -45,8 +45,8 @@ def test_fetch_task_result_tracks_lifecycle(conn, queue_name):
     )
 
     conn.execute(
-        "SELECT absurd.complete_run(%s, %s, %s)",
-        (queue, claim["run_id"], json.dumps({"ok": True})),
+        "SELECT absurd.complete_run(%s, %s, %s, %s)",
+        (queue, claim["run_id"], json.dumps({"ok": True}), claim["claim_token"]),
     )
 
     assert client.fetch_task_result(spawned["task_id"]) == TaskResultSnapshot(

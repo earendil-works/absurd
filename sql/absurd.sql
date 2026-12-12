@@ -258,7 +258,8 @@ begin
         failed_at timestamptz,
         result jsonb,
         failure_reason jsonb,
-        created_at timestamptz not null default absurd.current_time()
+        created_at timestamptz not null default absurd.current_time(),
+        claim_token uuid
      ) %s',
     'r_' || p_queue_name,
     v_r_suffix
@@ -912,11 +913,12 @@ $$;
 
 -- Workers call this to reserve a task from a given queue
 -- for a given reservation period in seconds.
-create function absurd.claim_task (
+create function absurd._claim_task (
   p_queue_name text,
   p_worker_id text,
-  p_claim_timeout integer default 30,
-  p_qty integer default 1
+  p_claim_timeout integer,
+  p_qty integer,
+  p_fenced boolean
 )
   returns table (
     run_id uuid,
@@ -928,7 +930,8 @@ create function absurd.claim_task (
     max_attempts integer,
     headers jsonb,
     wake_event text,
-    event_payload jsonb
+    event_payload jsonb,
+    claim_token uuid
   )
   language plpgsql
 as $$
@@ -986,6 +989,7 @@ begin
     execute format(
       'select run_id,
               claimed_by,
+              claim_token,
               claim_expires_at,
               attempt
          from absurd.%I
@@ -1009,7 +1013,8 @@ begin
         'claimExpiredAt', v_expired_run.claim_expires_at,
         'attempt', v_expired_run.attempt
       )),
-      null
+      null,
+      v_expired_run.claim_token
     );
   end loop;
 
@@ -1029,11 +1034,12 @@ begin
         update absurd.%1$I r
            set state = ''running'',
                claimed_by = $3,
+               claim_token = case when $5 then gen_random_uuid() end,
                claim_expires_at = $4,
                started_at = $1,
                available_at = $1
          where run_id in (select run_id from candidate)
-         returning r.run_id, r.task_id, r.attempt
+         returning r.run_id, r.task_id, r.attempt, r.claim_token
      ),
      task_upd as (
         update absurd.%2$I t
@@ -1061,9 +1067,10 @@ begin
        t.params,
        t.retry_strategy,
        t.max_attempts,
-      t.headers,
-      r.wake_event,
-      r.event_payload
+       t.headers,
+       r.wake_event,
+       r.event_payload,
+       u.claim_token
      from updated u
      join absurd.%1$I r on r.run_id = u.run_id
      join absurd.%2$I t on t.task_id = u.task_id
@@ -1073,51 +1080,120 @@ begin
     'w_' || p_queue_name
   );
 
-  return query execute v_sql using v_now, v_qty, v_worker_id, v_claim_until;
+  return query execute v_sql using v_now, v_qty, v_worker_id, v_claim_until, p_fenced;
 end;
 $$;
 
--- Markes a run as completed
+-- Keep the original result shape for legacy callers, including SELECT *.
+create function absurd.claim_task (
+  p_queue_name text,
+  p_worker_id text,
+  p_claim_timeout integer default 30,
+  p_qty integer default 1
+)
+  returns table (
+    run_id uuid,
+    task_id uuid,
+    attempt integer,
+    task_name text,
+    params jsonb,
+    retry_strategy jsonb,
+    max_attempts integer,
+    headers jsonb,
+    wake_event text,
+    event_payload jsonb
+  )
+  language sql
+as $$
+  select run_id, task_id, attempt, task_name, params, retry_strategy,
+         max_attempts, headers, wake_event, event_payload
+    from absurd._claim_task($1, $2, $3, $4, false);
+$$;
+
+create function absurd.claim_task_with_token (
+  p_queue_name text,
+  p_worker_id text,
+  p_claim_timeout integer default 30,
+  p_qty integer default 1
+)
+  returns table (
+    run_id uuid,
+    task_id uuid,
+    attempt integer,
+    task_name text,
+    params jsonb,
+    retry_strategy jsonb,
+    max_attempts integer,
+    headers jsonb,
+    wake_event text,
+    event_payload jsonb,
+    claim_token uuid
+  )
+  language sql
+as $$
+  select * from absurd._claim_task($1, $2, $3, $4, true);
+$$;
+
+-- Compare under the run lock. NULL matches only legacy claims. Expiry makes
+-- a run eligible for sweeping; it does not itself revoke ownership.
+create function absurd._check_claim (p_actual uuid, p_expected uuid)
+  returns void
+  language plpgsql
+as $$
+begin
+  if p_actual is distinct from p_expected then
+    raise exception sqlstate 'AB004' using message = 'The worker claim has been lost';
+  end if;
+end;
+$$;
+
+-- Marks a run as completed
 create function absurd.complete_run (
   p_queue_name text,
   p_run_id uuid,
-  p_state jsonb default null
+  p_state jsonb,
+  p_claim_token uuid
 )
   returns void
   language plpgsql
 as $$
 declare
+  v_claim_token uuid;
   v_task_id uuid;
   v_state text;
   v_now timestamptz := absurd.current_time();
 begin
   execute format(
-    'select task_id, state
+    'select task_id, state, claim_token
        from absurd.%I
       where run_id = $1
       for update',
     'r_' || p_queue_name
   )
-  into v_task_id, v_state
+  into v_task_id, v_state, v_claim_token
   using p_run_id;
+
+  if v_state = 'cancelled' then
+    raise exception sqlstate 'AB001' using message = 'Task has been cancelled';
+  end if;
+  if v_state = 'failed' then
+    raise exception sqlstate 'AB002' using message = format('Run "%s" has already failed in queue "%s"', p_run_id, p_queue_name);
+  end if;
+
+  perform absurd._check_claim(v_claim_token, p_claim_token);
 
   if v_task_id is null then
     raise exception 'Run "%" not found in queue "%"', p_run_id, p_queue_name;
   end if;
 
   if v_state <> 'running' then
-    if v_state = 'cancelled' then
-      raise exception sqlstate 'AB001' using message = 'Task has been cancelled';
-    end if;
-    if v_state = 'failed' then
-      raise exception sqlstate 'AB002' using message = format('Run "%s" has already failed in queue "%s"', p_run_id, p_queue_name);
-    end if;
     raise exception 'Run "%" is not currently running in queue "%"', p_run_id, p_queue_name;
   end if;
 
   execute format(
     'update absurd.%I
         set state = ''completed'',
+            claim_token = null,
             completed_at = $2,
             result = $3
       where run_id = $1',
@@ -1140,27 +1216,42 @@ begin
 end;
 $$;
 
+create function absurd.complete_run (
+  p_queue_name text,
+  p_run_id uuid,
+  p_state jsonb default null
+)
+  returns void
+  language sql
+as $$
+  select absurd.complete_run($1, $2, $3, null::uuid);
+$$;
+
 create function absurd.schedule_run (
   p_queue_name text,
   p_run_id uuid,
-  p_wake_at timestamptz
+  p_wake_at timestamptz,
+  p_claim_token uuid
 )
   returns void
   language plpgsql
 as $$
 declare
+  v_claim_token uuid;
   v_task_id uuid;
 begin
   execute format(
-    'select task_id
+    'select task_id, claim_token
        from absurd.%I
       where run_id = $1
         and state = ''running''
       for update',
     'r_' || p_queue_name
   )
-  into v_task_id
+  into v_task_id, v_claim_token
   using p_run_id;
+
+  perform absurd._check_claim(v_claim_token, p_claim_token);
 
   if v_task_id is null then
     raise exception 'Run "%" is not currently running in queue "%"', p_run_id, p_queue_name;
@@ -1170,6 +1261,7 @@ begin
     'update absurd.%I
         set state = ''sleeping'',
             claimed_by = null,
+            claim_token = null,
             claim_expires_at = null,
             available_at = $2,
             wake_event = null
@@ -1186,16 +1278,29 @@ begin
 end;
 $$;
 
+create function absurd.schedule_run (
+  p_queue_name text,
+  p_run_id uuid,
+  p_wake_at timestamptz
+)
+  returns void
+  language sql
+as $$
+  select absurd.schedule_run($1, $2, $3, null::uuid);
+$$;
+
 create function absurd.fail_run (
   p_queue_name text,
   p_run_id uuid,
   p_reason jsonb,
-  p_retry_at timestamptz default null
+  p_retry_at timestamptz,
+  p_claim_token uuid
 )
   returns void
   language plpgsql
 as $$
 declare
+  v_claim_token uuid;
   v_task_id uuid;
   v_attempt integer;
   v_run_state text;
@@ -1216,18 +1321,14 @@ declare
   v_cancelled_at timestamptz := null;
 begin
   execute format(
-    'select r.task_id, r.attempt, r.state
+    'select r.task_id, r.attempt, r.state, r.claim_token
        from absurd.%I r
       where r.run_id = $1
       for update',
     'r_' || p_queue_name
   )
-  into v_task_id, v_attempt, v_run_state
+  into v_task_id, v_attempt, v_run_state, v_claim_token
   using p_run_id;
-
-  if v_task_id is null then
-    raise exception 'Run "%" cannot be failed in queue "%"', p_run_id, p_queue_name;
-  end if;
 
   if v_run_state = 'cancelled' then
     raise exception sqlstate 'AB001' using message = 'Task has been cancelled';
@@ -1235,6 +1336,12 @@ begin
 
   if v_run_state = 'failed' then
     raise exception sqlstate 'AB002' using message = format('Run "%s" has already failed in queue "%s"', p_run_id, p_queue_name);
+  end if;
+
+  perform absurd._check_claim(v_claim_token, p_claim_token);
+
+  if v_task_id is null then
+    raise exception 'Run "%" cannot be failed in queue "%"', p_run_id, p_queue_name;
   end if;
 
   if v_run_state not in ('running', 'sleeping') then
@@ -1254,6 +1361,7 @@ begin
   execute format(
     'update absurd.%I
         set state = ''failed'',
+            claim_token = null,
             wake_event = null,
             failed_at = $2,
             failure_reason = $3
@@ -1329,6 +1437,18 @@ begin
     'w_' || p_queue_name
   ) using p_run_id;
 end;
+$$;
+
+create function absurd.fail_run (
+  p_queue_name text,
+  p_run_id uuid,
+  p_reason jsonb,
+  p_retry_at timestamptz default null
+)
+  returns void
+  language sql
+as $$
+  select absurd.fail_run($1, $2, $3, $4, null::uuid);
 $$;
 
 -- Retries a failed task either by extending attempts on the same task or by
@@ -1471,12 +1591,14 @@ create function absurd.set_task_checkpoint_state (
   p_step_name text,
   p_state jsonb,
   p_owner_run uuid,
-  p_extend_claim_by integer default null
+  p_extend_claim_by integer,
+  p_claim_token uuid
 )
   returns void
   language plpgsql
 as $$
 declare
+  v_claim_token uuid;
   v_now timestamptz := absurd.current_time();
   v_new_attempt integer;
   v_existing_attempt integer;
@@ -1488,27 +1610,32 @@ begin
     raise exception 'step_name must be provided';
   end if;
 
+  -- A sweep may fail this run while the checkpoint is waiting. Lock and
+  -- recheck it before extending the lease or writing any checkpoint.
   execute format(
-    'select r.attempt, r.state, t.state
+    'select r.attempt, r.state, t.state, r.claim_token
        from absurd.%I r
        join absurd.%I t on t.task_id = r.task_id
-      where r.run_id = $1',
+      where r.run_id = $1 and r.task_id = $2
+      for update of r',
     'r_' || p_queue_name,
     't_' || p_queue_name
   )
-  into v_new_attempt, v_run_state, v_task_state
-  using p_owner_run;
+  into v_new_attempt, v_run_state, v_task_state, v_claim_token
+  using p_owner_run, p_task_id;
 
-  if v_new_attempt is null then
-    raise exception 'Run "%" not found for checkpoint', p_owner_run;
-  end if;
-
-  if v_task_state = 'cancelled' then
+  if v_run_state = 'cancelled' or v_task_state = 'cancelled' then
     raise exception sqlstate 'AB001' using message = 'Task has been cancelled';
   end if;
 
   if v_run_state = 'failed' then
     raise exception sqlstate 'AB002' using message = format('Run "%s" has already failed in queue "%s"', p_owner_run, p_queue_name);
+  end if;
+
+  perform absurd._check_claim(v_claim_token, p_claim_token);
+
+  if v_new_attempt is null then
+    raise exception 'Run "%" not found for checkpoint', p_owner_run;
   end if;
 
   -- Extend the claim if requested
@@ -1552,15 +1679,31 @@ begin
 end;
 $$;
 
+create function absurd.set_task_checkpoint_state (
+  p_queue_name text,
+  p_task_id uuid,
+  p_step_name text,
+  p_state jsonb,
+  p_owner_run uuid,
+  p_extend_claim_by integer default null
+)
+  returns void
+  language sql
+as $$
+  select absurd.set_task_checkpoint_state($1, $2, $3, $4, $5, $6, null::uuid);
+$$;
+
 create function absurd.extend_claim (
   p_queue_name text,
   p_run_id uuid,
-  p_extend_by integer
+  p_extend_by integer,
+  p_claim_token uuid
 )
   returns void
   language plpgsql
 as $$
 declare
+  v_claim_token uuid;
   v_now timestamptz := absurd.current_time();
   v_task_state text;
   v_run_state text;
@@ -1573,7 +1716,7 @@ begin
   execute format(
     'select r.state,
             r.claim_expires_at,
-            t.state
+            t.state, r.claim_token
        from absurd.%I r
        join absurd.%I t on t.task_id = r.task_id
       where r.run_id = $1
@@ -1581,21 +1724,24 @@ begin
     'r_' || p_queue_name,
     't_' || p_queue_name
   )
-  into v_run_state, v_claim_expires_at, v_task_state
+  into v_run_state, v_claim_expires_at, v_task_state, v_claim_token
   using p_run_id;
-
-  if v_run_state is null then
-    raise exception 'Run "%" not found in queue "%"', p_run_id, p_queue_name;
-  end if;
 
   if v_task_state = 'cancelled' then
     raise exception sqlstate 'AB001' using message = 'Task has been cancelled';
   end if;
 
+  if v_run_state = 'failed' then
+    raise exception sqlstate 'AB002' using message = format('Run "%s" has already failed in queue "%s"', p_run_id, p_queue_name);
+  end if;
+
+  perform absurd._check_claim(v_claim_token, p_claim_token);
+
+  if v_run_state is null then
+    raise exception 'Run "%" not found in queue "%"', p_run_id, p_queue_name;
+  end if;
+
   if v_run_state <> 'running' then
-    if v_run_state = 'failed' then
-      raise exception sqlstate 'AB002' using message = format('Run "%s" has already failed in queue "%s"', p_run_id, p_queue_name);
-    end if;
     raise exception 'Run "%" is not currently running in queue "%"', p_run_id, p_queue_name;
   end if;
 
@@ -1611,6 +1757,17 @@ begin
   )
   using p_run_id, v_now, p_extend_by;
 end;
+$$;
+
+create function absurd.extend_claim (
+  p_queue_name text,
+  p_run_id uuid,
+  p_extend_by integer
+)
+  returns void
+  language sql
+as $$
+  select absurd.extend_claim($1, $2, $3, null::uuid);
 $$;
 
 -- Returns one checkpoint by name. By default only committed checkpoint rows
@@ -1703,7 +1860,8 @@ create function absurd.await_event (
   p_run_id uuid,
   p_step_name text,
   p_event_name text,
-  p_timeout integer default null
+  p_timeout integer,
+  p_claim_token uuid
 )
   returns table (
     should_suspend boolean,
@@ -1712,6 +1870,7 @@ create function absurd.await_event (
   language plpgsql
 as $$
 declare
+  v_claim_token uuid;
   v_run_state text;
   v_existing_payload jsonb;
   v_event_payload jsonb;
@@ -1775,23 +1934,25 @@ begin
   ) using p_event_name;
 
   execute format(
-    'select r.state, r.event_payload, r.wake_event, t.state
+    'select r.state, r.event_payload, r.wake_event, t.state, r.claim_token
        from absurd.%I r
        join absurd.%I t on t.task_id = r.task_id
-      where r.run_id = $1
+      where r.run_id = $1 and r.task_id = $2
       for update',
     'r_' || p_queue_name,
     't_' || p_queue_name
   )
-  into v_run_state, v_existing_payload, v_wake_event, v_task_state
-  using p_run_id;
-
-  if v_run_state is null then
-    raise exception 'Run "%" not found while awaiting event', p_run_id;
-  end if;
+  into v_run_state, v_existing_payload, v_wake_event, v_task_state, v_claim_token
+  using p_run_id, p_task_id;
 
   if v_task_state = 'cancelled' then
     raise exception sqlstate 'AB001' using message = 'Task has been cancelled';
+  end if;
+
+  perform absurd._check_claim(v_claim_token, p_claim_token);
+
+  if v_run_state is null then
+    raise exception 'Run "%" not found while awaiting event', p_run_id;
   end if;
 
   execute format(
@@ -1864,6 +2025,7 @@ begin
     'update absurd.%I
         set state = ''sleeping'',
             claimed_by = null,
+            claim_token = null,
             claim_expires_at = null,
             available_at = $3,
             wake_event = $2,
@@ -1882,6 +2044,23 @@ begin
   return query select true, null::jsonb;
   return;
 end;
+$$;
+
+create function absurd.await_event (
+  p_queue_name text,
+  p_task_id uuid,
+  p_run_id uuid,
+  p_step_name text,
+  p_event_name text,
+  p_timeout integer default null
+)
+  returns table (
+    should_suspend boolean,
+    payload jsonb
+  )
+  language sql
+as $$
+  select * from absurd.await_event($1, $2, $3, $4, $5, $6, null::uuid);
 $$;
 
 create function absurd.emit_event (
@@ -2034,6 +2213,7 @@ begin
     'update absurd.%I
         set state = ''cancelled'',
             claimed_by = null,
+            claim_token = null,
             claim_expires_at = null
       where task_id = $1
         and state not in (''completed'', ''failed'', ''cancelled'')',

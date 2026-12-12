@@ -317,10 +317,11 @@ describe("Basic SDK Operations", () => {
       expect(claim.run_id).toBe(runID);
 
       const wakeAt = new Date(baseTime.getTime() + 5 * 60 * 1000);
-      await ctx.pool.query(`SELECT absurd.schedule_run($1, $2, $3)`, [
+      await ctx.pool.query(`SELECT absurd.schedule_run($1, $2, $3, $4)`, [
         ctx.queueName,
         runID,
         wakeAt,
+        claim.claim_token,
       ]);
 
       const scheduledRun = await ctx.getRun(runID);
@@ -340,6 +341,11 @@ describe("Basic SDK Operations", () => {
       });
       expect(resumed.run_id).toBe(runID);
       expect(resumed.attempt).toBe(1);
+      expect(resumed.claim_token).not.toBe(claim.claim_token);
+
+      // A late completion from the original invocation must not complete
+      // or fail the resumed run, even though worker ID and run ID match.
+      await absurd.executeTask(claim, 120);
 
       const resumedRun = await ctx.getRun(runID);
       expect(resumedRun).toMatchObject({
@@ -423,10 +429,11 @@ describe("Basic SDK Operations", () => {
 
       const finishTime = new Date(base.getTime() + 10 * 60 * 1000);
       await ctx.setFakeNow(finishTime);
-      await ctx.pool.query(`SELECT absurd.complete_run($1, $2, $3)`, [
+      await ctx.pool.query(`SELECT absurd.complete_run($1, $2, $3, $4)`, [
         ctx.queueName,
         runID,
         JSON.stringify({ status: "done" }),
+        claim.claim_token,
       ]);
 
       await absurd.emitEvent("cleanup-event", { kind: "notify" });

@@ -749,6 +749,7 @@ app, err := absurd.New(absurd.Options{
 | Error | Description |
 |-------|-------------|
 | `absurd.ErrNoTaskContext` | No active task context in the provided `context.Context` |
+| `absurd.ErrLostClaim` | The worker no longer owns the run. Stop processing this claim. |
 | `absurd.ErrTaskNotFound` | Task result lookup could not find the task |
 | `*absurd.TimeoutError` | Returned by `AwaitEvent()` / `AwaitTaskResult()` on timeout |
 

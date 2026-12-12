@@ -418,6 +418,7 @@ const app = new Absurd({
 |-------|-------------|
 | `SuspendTask` | Internal — task suspended (sleep/event). Never visible to user code. |
 | `CancelledTask` | Internal — task was cancelled. Never visible to user code. |
+| `LostClaimError` | The worker no longer owns the run. Stop processing this claim. |
 | `FailedTask` | Internal — run already failed (e.g., claim expired). |
 | `TimeoutError` | Thrown by `awaitEvent()` / `awaitTaskResult()` when the timeout expires. |
 

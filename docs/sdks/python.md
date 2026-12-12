@@ -540,6 +540,7 @@ modules across workers so checkpoint replay preserves types.
 |-------|-------------|
 | `SuspendTask` | Internal — task suspended. Never visible to user code. |
 | `CancelledTask` | Internal — task was cancelled. |
+| `LostClaimError` | The worker no longer owns the run. Stop processing this claim. |
 | `FailedTask` | Internal — run already failed. |
 | `TimeoutError` | Thrown by `await_event()` / `await_task_result()` when timeout expires. |
 
