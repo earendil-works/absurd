@@ -26,6 +26,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     TypedDict,
     TypeVar,
     Union,
@@ -35,6 +36,7 @@ from typing import (
 
 from psycopg import AsyncConnection, Connection
 from psycopg.rows import dict_row
+from psycopg.types.json import set_json_loads
 
 __all__ = [
     "Absurd",
@@ -57,6 +59,7 @@ __all__ = [
     "StepHandle",
     "ClaimedTask",
     "AbsurdHooks",
+    "JsonModule",
     "get_current_context",
 ]
 
@@ -262,6 +265,27 @@ TaskHandler = Callable[[Any, "TaskContext"], Any]
 AsyncTaskHandler = Callable[[Any, "AsyncTaskContext"], Awaitable[Any]]
 
 
+class JsonModule(Protocol):
+    """JSON serializer for task data, compatible with the standard json module."""
+
+    def dumps(self, value: Any, /) -> Union[str, bytes]: ...
+    def loads(self, data: Union[str, bytes], /) -> Any: ...
+
+
+@dataclass(frozen=True)
+class _JsonCodec:
+    module: JsonModule = json
+
+    def dumps(self, value: Any) -> str:
+        data = self.module.dumps(value)
+        return data.decode("utf-8") if isinstance(data, bytes) else data
+
+    def configure(self, cursor: Any) -> None:
+        # Never change adapters on a caller-owned connection.
+        if self.module is not json:
+            set_json_loads(self.module.loads, cursor)
+
+
 class SuspendTask(Exception):
     """Internal exception thrown to suspend a run."""
 
@@ -336,11 +360,12 @@ def _complete_task_run(
     queue_name: str,
     run_id: str,
     result: Optional[JsonValue],
+    codec: _JsonCodec = _JsonCodec(),
 ) -> None:
     with _task_state_exception_handling():
         conn.cursor().execute(
             "SELECT absurd.complete_run(%s, %s, %s)",
-            (queue_name, run_id, json.dumps(result)),
+            (queue_name, run_id, codec.dumps(result)),
         )
 
 
@@ -368,11 +393,12 @@ async def _complete_task_run_async(
     queue_name,
     run_id,
     result,
+    codec: _JsonCodec = _JsonCodec(),
 ) -> None:
     with _task_state_exception_handling():
         await conn.cursor().execute(
             "SELECT absurd.complete_run(%s, %s, %s)",
-            (queue_name, run_id, json.dumps(result)),
+            (queue_name, run_id, codec.dumps(result)),
         )
 
 
@@ -396,22 +422,30 @@ async def _fail_task_run_async(
 
 
 def _fetch_task_result_snapshot(
-    conn: Connection[Any], queue_name: str, task_id: str
+    conn: Connection[Any],
+    queue_name: str,
+    task_id: str,
+    codec: _JsonCodec = _JsonCodec(),
 ) -> Optional[TaskResultSnapshot]:
     query = """SELECT state, result, failure_reason
                FROM absurd.get_task_result(%s, %s)"""
     cursor = conn.cursor(row_factory=dict_row)
+    codec.configure(cursor)
     cursor.execute(query, (queue_name, task_id))
     row = cursor.fetchone()
     return _task_result_snapshot_from_row(row)
 
 
 async def _fetch_task_result_snapshot_async(
-    conn: AsyncConnection[Any], queue_name: str, task_id: str
+    conn: AsyncConnection[Any],
+    queue_name: str,
+    task_id: str,
+    codec: _JsonCodec = _JsonCodec(),
 ) -> Optional[TaskResultSnapshot]:
     query = """SELECT state, result, failure_reason
                FROM absurd.get_task_result(%s, %s)"""
     cursor = conn.cursor(row_factory=dict_row)
+    codec.configure(cursor)
     await cursor.execute(query, (queue_name, task_id))
     row = await cursor.fetchone()
     return _task_result_snapshot_from_row(row)
@@ -624,9 +658,11 @@ def _create_task_context(
     queue_name: str,
     task: ClaimedTask,
     claim_timeout: int,
+    codec: _JsonCodec = _JsonCodec(),
 ) -> TaskContext:
     """Create a new task context by loading checkpoints"""
     cursor = conn.cursor(row_factory=dict_row)
+    codec.configure(cursor)
     cursor.execute(
         """SELECT checkpoint_name, state, status, owner_run_id, updated_at
             FROM absurd.get_task_checkpoint_states(%s, %s, %s)""",
@@ -639,6 +675,7 @@ def _create_task_context(
     ctx._queue_name = queue_name
     ctx._task = task
     ctx._checkpoint_cache = cache
+    ctx._codec = codec
     ctx._claim_timeout = claim_timeout
     ctx._step_name_counter = {}
     return ctx
@@ -650,9 +687,11 @@ async def _create_async_task_context(
     queue_name: str,
     task: ClaimedTask,
     claim_timeout: int,
+    codec: _JsonCodec = _JsonCodec(),
 ) -> AsyncTaskContext:
     """Create a new async task context by loading checkpoints"""
     cursor = conn.cursor(row_factory=dict_row)
+    codec.configure(cursor)
     await cursor.execute(
         """SELECT checkpoint_name, state, status, owner_run_id, updated_at
             FROM absurd.get_task_checkpoint_states(%s, %s, %s)""",
@@ -666,6 +705,7 @@ async def _create_async_task_context(
     ctx._queue_name = queue_name
     ctx._task = task
     ctx._checkpoint_cache = cache
+    ctx._codec = codec
     ctx._claim_timeout = claim_timeout
     ctx._step_name_counter = {}
     return ctx
@@ -679,6 +719,7 @@ class TaskContext:
     _queue_name: str
     _task: ClaimedTask
     _checkpoint_cache: Dict[str, JsonValue]
+    _codec: _JsonCodec
     _claim_timeout: int
     _step_name_counter: Dict[str, int]
 
@@ -832,6 +873,7 @@ class TaskContext:
             raise TimeoutError(f'Timed out waiting for event "{event_name}"')
 
         cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
         with _task_state_exception_handling():
             cursor.execute(
                 """SELECT should_suspend, payload
@@ -888,7 +930,9 @@ class TaskContext:
                     next_heartbeat_at = time.monotonic() * 1000 + heartbeat_interval_ms
 
             snapshot = _await_task_result_with_backoff(
-                lambda: _fetch_task_result_snapshot(self._conn, queue, task_id),
+                lambda: _fetch_task_result_snapshot(
+                    self._conn, queue, task_id, self._codec
+                ),
                 task_id,
                 timeout,
                 maybe_heartbeat,
@@ -906,7 +950,7 @@ class TaskContext:
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT absurd.emit_event(%s, %s, %s)",
-            (self._queue_name, event_name, json.dumps(payload)),
+            (self._queue_name, event_name, self._codec.dumps(payload)),
         )
 
     def heartbeat(self, seconds: Optional[int] = None) -> None:
@@ -934,6 +978,7 @@ class TaskContext:
             return self._checkpoint_cache[checkpoint_name]
 
         cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
         cursor.execute(
             """SELECT checkpoint_name, state, status, owner_run_id, updated_at
                FROM absurd.get_task_checkpoint_state(%s, %s, %s)""",
@@ -958,7 +1003,7 @@ class TaskContext:
                     self._queue_name,
                     self._task["task_id"],
                     checkpoint_name,
-                    json.dumps(value),
+                    self._codec.dumps(value),
                     self._task["run_id"],
                     self._claim_timeout,
                 ),
@@ -982,6 +1027,7 @@ class AsyncTaskContext:
     _queue_name: str
     _task: ClaimedTask
     _checkpoint_cache: Dict[str, JsonValue]
+    _codec: _JsonCodec
     _claim_timeout: int
     _step_name_counter: Dict[str, int]
 
@@ -1095,6 +1141,7 @@ class AsyncTaskContext:
             raise TimeoutError(f'Timed out waiting for event "{event_name}"')
 
         cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
         with _task_state_exception_handling():
             await cursor.execute(
                 """SELECT should_suspend, payload
@@ -1151,7 +1198,9 @@ class AsyncTaskContext:
                     next_heartbeat_at = time.monotonic() * 1000 + heartbeat_interval_ms
 
             snapshot = await _await_task_result_with_backoff_async(
-                lambda: _fetch_task_result_snapshot_async(self._conn, queue, task_id),
+                lambda: _fetch_task_result_snapshot_async(
+                    self._conn, queue, task_id, self._codec
+                ),
                 task_id,
                 timeout,
                 maybe_heartbeat,
@@ -1171,7 +1220,7 @@ class AsyncTaskContext:
         cursor = self._conn.cursor()
         await cursor.execute(
             "SELECT absurd.emit_event(%s, %s, %s)",
-            (self._queue_name, event_name, json.dumps(payload)),
+            (self._queue_name, event_name, self._codec.dumps(payload)),
         )
 
     async def heartbeat(self, seconds: Optional[int] = None) -> None:
@@ -1201,6 +1250,7 @@ class AsyncTaskContext:
             return self._checkpoint_cache[checkpoint_name]
 
         cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
         await cursor.execute(
             """SELECT checkpoint_name, state, status, owner_run_id, updated_at
                FROM absurd.get_task_checkpoint_state(%s, %s, %s)""",
@@ -1225,7 +1275,7 @@ class AsyncTaskContext:
                     self._queue_name,
                     self._task["task_id"],
                     checkpoint_name,
-                    json.dumps(value),
+                    self._codec.dumps(value),
                     self._task["run_id"],
                     self._claim_timeout,
                 ),
@@ -1249,10 +1299,13 @@ class _AbsurdBase:
         queue_name: str = "default",
         default_max_attempts: int = 5,
         hooks: Optional[AbsurdHooks] = None,
+        json_module: JsonModule = json,
     ) -> None:
         self._queue_name = _validate_queue_name(queue_name)
         self._default_max_attempts = default_max_attempts
         self._hooks: AbsurdHooks = hooks if hooks is not None else {}
+        self._codec = _JsonCodec(json_module)
+
         self._registry: Dict[str, Dict[str, Any]] = {}
         self._worker_running = False
 
@@ -1345,6 +1398,7 @@ class Absurd(_AbsurdBase):
         queue_name: str = "default",
         default_max_attempts: int = 5,
         hooks: Optional[AbsurdHooks] = None,
+        json_module: JsonModule = json,
     ) -> None:
         validated_queue_name = _validate_queue_name(queue_name)
 
@@ -1359,7 +1413,7 @@ class Absurd(_AbsurdBase):
         else:
             self._conn = conn_or_url
             self._owned_conn = False
-        super().__init__(validated_queue_name, default_max_attempts, hooks)
+        super().__init__(validated_queue_name, default_max_attempts, hooks, json_module)
 
     def register_task(
         self,
@@ -1534,7 +1588,7 @@ class Absurd(_AbsurdBase):
         cursor.execute(
             """SELECT task_id, run_id, attempt
                FROM absurd.spawn_task(%s, %s, %s, %s)""",
-            (actual_queue, task_name, json.dumps(params), json.dumps(options)),
+            (actual_queue, task_name, self._codec.dumps(params), json.dumps(options)),
         )
         row = cursor.fetchone()
 
@@ -1554,7 +1608,7 @@ class Absurd(_AbsurdBase):
         queue = _validate_queue_name(
             queue_name if queue_name is not None else self._queue_name
         )
-        return _fetch_task_result_snapshot(self._conn, queue, task_id)
+        return _fetch_task_result_snapshot(self._conn, queue, task_id, self._codec)
 
     def await_task_result(
         self,
@@ -1567,7 +1621,9 @@ class Absurd(_AbsurdBase):
             queue_name if queue_name is not None else self._queue_name
         )
         return _await_task_result_with_backoff(
-            lambda: _fetch_task_result_snapshot(self._conn, queue, task_id),
+            lambda: _fetch_task_result_snapshot(
+                self._conn, queue, task_id, self._codec
+            ),
             task_id,
             timeout,
         )
@@ -1588,7 +1644,7 @@ class Absurd(_AbsurdBase):
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT absurd.emit_event(%s, %s, %s)",
-            (queue, event_name, json.dumps(payload)),
+            (queue, event_name, self._codec.dumps(payload)),
         )
 
     def retry_task(
@@ -1644,6 +1700,7 @@ class Absurd(_AbsurdBase):
     ) -> List[ClaimedTask]:
         """Claim up to batch_size tasks from the queue"""
         cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
         cursor.execute(
             """SELECT run_id, task_id, attempt, task_name, params, retry_strategy, max_attempts,
                       headers, wake_event, event_payload
@@ -1810,7 +1867,7 @@ class Absurd(_AbsurdBase):
             return
 
         ctx = _create_task_context(
-            task["task_id"], self._conn, queue_name, task, claim_timeout
+            task["task_id"], self._conn, queue_name, task, claim_timeout, self._codec
         )
 
         # Set contextvar and execute with optional wrap hook
@@ -1831,7 +1888,9 @@ class Absurd(_AbsurdBase):
                 )
             else:
                 result = cast(JsonValue, registration["handler"](task["params"], ctx))
-            _complete_task_run(self._conn, queue_name, task["run_id"], result)
+            _complete_task_run(
+                self._conn, queue_name, task["run_id"], result, self._codec
+            )
         except (SuspendTask, CancelledTask, FailedTask):
             pass
         except Exception as err:
@@ -1852,6 +1911,7 @@ class AsyncAbsurd(_AbsurdBase):
         queue_name: str = "default",
         default_max_attempts: int = 5,
         hooks: Optional[AbsurdHooks] = None,
+        json_module: JsonModule = json,
     ) -> None:
         if conn_or_url is None:
             conn_or_url = _default_connection_url()
@@ -1864,7 +1924,7 @@ class AsyncAbsurd(_AbsurdBase):
             self._conn = conn_or_url
             self._conn_string = None
             self._owned_conn = False
-        super().__init__(queue_name, default_max_attempts, hooks)
+        super().__init__(queue_name, default_max_attempts, hooks, json_module)
 
     def register_task(
         self,
@@ -2072,7 +2132,7 @@ class AsyncAbsurd(_AbsurdBase):
         await cursor.execute(
             """SELECT task_id, run_id, attempt
                FROM absurd.spawn_task(%s, %s, %s, %s)""",
-            (actual_queue, task_name, json.dumps(params), json.dumps(options)),
+            (actual_queue, task_name, self._codec.dumps(params), json.dumps(options)),
         )
         row = await cursor.fetchone()
 
@@ -2095,7 +2155,9 @@ class AsyncAbsurd(_AbsurdBase):
         queue = _validate_queue_name(
             queue_name if queue_name is not None else self._queue_name
         )
-        return await _fetch_task_result_snapshot_async(self._conn, queue, task_id)
+        return await _fetch_task_result_snapshot_async(
+            self._conn, queue, task_id, self._codec
+        )
 
     async def await_task_result(
         self,
@@ -2112,7 +2174,9 @@ class AsyncAbsurd(_AbsurdBase):
         )
         conn = self._conn
         return await _await_task_result_with_backoff_async(
-            lambda: _fetch_task_result_snapshot_async(conn, queue, task_id),
+            lambda: _fetch_task_result_snapshot_async(
+                conn, queue, task_id, self._codec
+            ),
             task_id,
             timeout,
         )
@@ -2135,7 +2199,7 @@ class AsyncAbsurd(_AbsurdBase):
         cursor = self._conn.cursor()
         await cursor.execute(
             "SELECT absurd.emit_event(%s, %s, %s)",
-            (queue, event_name, json.dumps(payload)),
+            (queue, event_name, self._codec.dumps(payload)),
         )
 
     async def retry_task(
@@ -2198,6 +2262,7 @@ class AsyncAbsurd(_AbsurdBase):
         await self._ensure_connected()
         assert self._conn is not None
         cursor = self._conn.cursor(row_factory=dict_row)
+        self._codec.configure(cursor)
         await cursor.execute(
             """SELECT run_id, task_id, attempt, task_name, params, retry_strategy, max_attempts,
                       headers, wake_event, event_payload
@@ -2369,7 +2434,7 @@ class AsyncAbsurd(_AbsurdBase):
             return
 
         ctx = await _create_async_task_context(
-            task["task_id"], self._conn, queue_name, task, claim_timeout
+            task["task_id"], self._conn, queue_name, task, claim_timeout, self._codec
         )
 
         # Set contextvar and execute with optional wrap hook
@@ -2393,7 +2458,7 @@ class AsyncAbsurd(_AbsurdBase):
                     JsonValue, await registration["handler"](task["params"], ctx)
                 )
             await _complete_task_run_async(
-                self._conn, queue_name, task["run_id"], result
+                self._conn, queue_name, task["run_id"], result, self._codec
             )
         except (SuspendTask, CancelledTask, FailedTask):
             pass

@@ -60,6 +60,7 @@ app = AsyncAbsurd(
 | `queue_name` | `str` | `"default"` | Default queue for operations |
 | `default_max_attempts` | `int` | `5` | Default retry limit |
 | `hooks` | `AbsurdHooks` | `None` | Lifecycle hooks |
+| `json_module` | `JsonModule` | `json` | Serializer for task data |
 
 ## Registering Tasks
 
@@ -500,6 +501,38 @@ app = Absurd(hooks={"wrap_task_execution": with_tracing})
 ```
 
 Both hooks also accept async callables when used with `AsyncAbsurd`.
+
+## Custom JSON serialization
+
+Pass a module or object with synchronous `dumps` and `loads` methods to
+`Absurd` or `AsyncAbsurd`. For example, to spawn tasks with Pydantic models:
+
+```python
+import json
+from absurd_sdk import Absurd
+from pydantic_core import to_jsonable_python
+
+
+class ModelJSON:
+    @staticmethod
+    def dumps(value):
+        return json.dumps(value, default=to_jsonable_python)
+
+    loads = staticmethod(json.loads)
+
+
+app = Absurd(json_module=ModelJSON)
+```
+
+Workers receive ordinary dictionaries in this example. To restore custom
+types, implement `loads` using `json.loads(data, object_hook=...)` and
+recognize only dictionaries with your own type tags.
+
+The module handles task parameters, results, checkpoints and events.
+`dumps` can return text or UTF-8 bytes. `loads` should accept text or bytes
+and may also see JSON metadata such as headers and retry settings.
+The SDK does not change JSON settings on shared connections. Use compatible
+modules across workers so checkpoint replay preserves types.
 
 ## Error Types
 

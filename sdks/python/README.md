@@ -170,6 +170,13 @@ explicit `queue=...` for safety. In that case, task-level defaults from
 `register_task(...)` are unavailable; spawn options (or client defaults) are
 used.
 
+## Custom JSON serialization
+
+Both `Absurd` and `AsyncAbsurd` accept a `json_module` argument. Pass a module
+or object with synchronous `dumps` and `loads` methods to customize how the SDK
+handles task parameters, results, checkpoints and events. By default the SDK
+uses Python's `json` module and the connection's JSON decoder.
+
 ## Task Result Snapshots
 
 You can inspect or await a task's result state. Both methods return a
