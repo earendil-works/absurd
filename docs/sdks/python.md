@@ -269,6 +269,21 @@ payload = ctx.await_event("order.shipped", timeout=86400)
 
 Raises `TimeoutError` if the timeout expires.
 
+#### `ctx.await_any_event(event_names, step_name=None, timeout=None)`
+
+Suspend until the first of several events is emitted.  Returns an
+`AwaitedEvent` with the `name` and the `payload` of that event, or `None` when
+the timeout expires first.  An event emitted before the wait returns at once.
+
+```python
+event = ctx.await_any_event(["file.uploaded:a", "file.uploaded:b"], timeout=3600)
+if event is not None:
+    print(event.name, event.payload)
+```
+
+The result, the timeout included, is stored as a checkpoint (default step name:
+`$awaitAnyEvent:<hash of the event names>`), so a replay returns the same result.
+
 #### `ctx.await_task_result(task_id, queue_name=None, timeout=None, step_name=None)`
 
 Durably wait for another task's terminal result from inside a task handler.
@@ -323,6 +338,7 @@ result = (
 )
 await ctx.sleep_for("cooldown", 3600)
 payload = await ctx.await_event("order.shipped")
+event = await ctx.await_any_event(["order.shipped", "order.cancelled"])
 child_result = await ctx.await_task_result(
     child_task_id,
     queue_name="child-workers",

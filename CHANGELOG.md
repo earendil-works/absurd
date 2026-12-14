@@ -4,6 +4,7 @@ This contains the changes between releases.
 
 # Unreleased
 
+* Added `await_any_event` (`awaitAnyEvent` in TypeScript, `AwaitAnyEvent` in Go) to wait for the first of several events.  Its timeout returns no event instead of raising, and the result, the timeout included, is stored as a checkpoint.  The primary key of the wait tables becomes `(run_id, step_name, event_name)`; the `0.5.1-main` migration changes it on existing queues.
 * Added per-claim tokens to prevent stale workers from updating a run after it is reclaimed. The Go, Python and TypeScript SDKs detect support on first poll. Restart workers that polled an older schema after upgrading the database.  #144
 * Fixed the Python SDK's async client to reconnect when its owned connection was interrupted (e.g. by an idle timeout or a server restart) instead of failing every later call with "the connection is closed".  #141
 * Fixed the Python SDK's asynchronous worker to refill free concurrency slots instead of waiting for every task in a claimed batch to finish, so a slow task no longer idles the remaining slots.  #137

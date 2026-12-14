@@ -1,9 +1,10 @@
 """Tests for event system"""
 
+import asyncio
 from datetime import datetime, timezone, timedelta
 from psycopg import sql
 
-from absurd_sdk import Absurd, JsonObject, TimeoutError
+from absurd_sdk import Absurd, AsyncAbsurd, JsonObject, TimeoutError
 
 
 def _set_fake_now(conn, fake_time):
@@ -273,3 +274,81 @@ def test_await_event_timeout_does_not_recreate_wait_on_resume(conn, queue_name):
     task = _get_task(conn, queue, spawned["task_id"])
     assert task["state"] == "completed"
     assert task["completed_payload"] == {"stage": "resumed", "payload": None}
+
+
+def test_await_any_event_returns_the_first_emitted_event(conn, queue_name):
+    queue = queue_name("any_event")
+    client = Absurd(conn, queue_name=queue)
+    client.create_queue()
+
+    @client.register_task("waiter")
+    def waiter_task(params, ctx):
+        first = ctx.await_any_event([f"a_{queue}", f"b_{queue}"], timeout=60)
+        return {"name": first.name, "payload": first.payload}
+
+    spawned = client.spawn("waiter", {})
+    client.work_batch("worker1", 60, 1)
+    assert _get_task(conn, queue, spawned["task_id"])["state"] == "sleeping"
+
+    client.emit_event(f"b_{queue}", {"value": 2})
+    client.emit_event(f"a_{queue}", {"value": 1})
+    client.work_batch("worker1", 60, 1)
+
+    assert _get_task(conn, queue, spawned["task_id"]) == {
+        "state": "completed",
+        "completed_payload": {"name": f"b_{queue}", "payload": {"value": 2}},
+    }
+
+
+def test_await_any_event_returns_none_on_timeout(conn, queue_name):
+    queue = queue_name("any_event_timeout")
+    client = Absurd(conn, queue_name=queue)
+    client.create_queue()
+    base = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    _set_fake_now(conn, base)
+
+    @client.register_task("waiter")
+    def waiter_task(params, ctx):
+        first = ctx.await_any_event([f"a_{queue}"], step_name="first", timeout=10)
+        second = ctx.await_any_event([f"b_{queue}"], step_name="second", timeout=10)
+        return {"first": first is None, "second": second and second.name}
+
+    spawned = client.spawn("waiter", {})
+    client.work_batch("worker1", 60, 1)
+
+    _set_fake_now(conn, base + timedelta(seconds=15))
+    client.work_batch("worker1", 60, 1)
+    client.emit_event(f"a_{queue}", 1)
+    client.emit_event(f"b_{queue}", 2)
+    client.work_batch("worker1", 60, 1)
+
+    assert _get_task(conn, queue, spawned["task_id"]) == {
+        "state": "completed",
+        "completed_payload": {"first": True, "second": f"b_{queue}"},
+    }
+
+
+def test_async_await_any_event_returns_the_emitted_event(conn, db_dsn, queue_name):
+    queue = queue_name("async_any_event")
+    Absurd(conn, queue_name=queue).create_queue()
+
+    async def run():
+        client = AsyncAbsurd(db_dsn, queue_name=queue)
+
+        @client.register_task("waiter")
+        async def waiter_task(params, ctx):
+            first = await ctx.await_any_event([f"a_{queue}", f"b_{queue}"], timeout=60)
+            return {"name": first.name, "payload": first.payload}
+
+        spawned = await client.spawn("waiter", {})
+        await client.work_batch("worker1", 60, 1)
+        await client.emit_event(f"a_{queue}", {"value": 1})
+        await client.work_batch("worker1", 60, 1)
+        await client.close()
+        return spawned["task_id"]
+
+    task_id = asyncio.run(run())
+    assert _get_task(conn, queue, task_id) == {
+        "state": "completed",
+        "completed_payload": {"name": f"a_{queue}", "payload": {"value": 1}},
+    }

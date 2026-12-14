@@ -353,3 +353,99 @@ def test_await_emit_event_race_does_not_lose_wakeup(db_dsn):
         with psycopg.connect(db_dsn, autocommit=True) as cleanup_conn:
             cleanup_conn.execute("set timezone to 'UTC'")
             cleanup_conn.execute("select absurd.drop_queue(%s)", (queue,))
+
+
+def _count_waits(client, queue, task_id):
+    return client.conn.execute(
+        sql.SQL("select count(*) from absurd.{t} where task_id = %s").format(
+            t=client.get_table("w", queue)
+        ),
+        (task_id,),
+    ).fetchone()[0]
+
+
+def test_await_any_event_wakes_on_any_event(client):
+    queue = "any-events"
+    client.create_queue(queue)
+    client.set_fake_now(datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc))
+
+    spawn = client.spawn_task(queue, "waiter", {})
+    run_id = client.claim_tasks(queue)[0]["run_id"]
+
+    first = client.await_any_event(queue, spawn.task_id, run_id, "wait", ["a", "b", "c"], 60)
+    assert first == {"should_suspend": True, "event_name": None, "payload": None}
+    assert client.get_run(queue, run_id)["state"] == "sleeping"
+    assert _count_waits(client, queue, spawn.task_id) == 3
+
+    client.emit_event(queue, "b", {"value": 2})
+
+    assert client.get_run(queue, run_id)["state"] == "pending"
+    assert _count_waits(client, queue, spawn.task_id) == 0
+    checkpoint = client.get_checkpoint(queue, spawn.task_id, "wait")
+    assert checkpoint["status"] == "committed"
+    assert checkpoint["state"] == {"event_name": "b", "payload": {"value": 2}}
+
+    replay_run_id = client.claim_tasks(queue)[0]["run_id"]
+    replay = client.await_any_event(queue, spawn.task_id, replay_run_id, "wait", ["a", "b", "c"], 60)
+    assert replay == {"should_suspend": False, "event_name": "b", "payload": {"value": 2}}
+
+    client.emit_event(queue, "a", {"value": 1})
+    assert client.get_run(queue, replay_run_id)["state"] == "running"
+    assert client.get_checkpoint(queue, spawn.task_id, "wait")["state"]["event_name"] == "b"
+
+
+def test_await_any_event_returns_an_event_emitted_before_the_wait(client):
+    queue = "any-events-early"
+    client.create_queue(queue)
+    base = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    client.set_fake_now(base)
+    client.emit_event(queue, "second", 2)
+    client.set_fake_now(base - timedelta(minutes=1))
+    client.emit_event(queue, "first", 1)
+    client.set_fake_now(base)
+
+    spawn = client.spawn_task(queue, "waiter", {})
+    run_id = client.claim_tasks(queue)[0]["run_id"]
+
+    response = client.await_any_event(
+        queue, spawn.task_id, run_id, "wait", ["second", "first", "never"], 60
+    )
+    assert response == {"should_suspend": False, "event_name": "first", "payload": 1}
+    assert _count_waits(client, queue, spawn.task_id) == 0
+    assert client.get_run(queue, run_id)["state"] == "running"
+
+
+def test_await_any_event_timeout_is_a_checkpoint(client):
+    queue = "any-events-timeout"
+    client.create_queue(queue)
+    base = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    client.set_fake_now(base)
+
+    spawn = client.spawn_task(queue, "waiter", {})
+    run_id = client.claim_tasks(queue)[0]["run_id"]
+
+    first = client.await_any_event(queue, spawn.task_id, run_id, "wait", ["a", "b"], 10)
+    assert first["should_suspend"] is True
+    assert client.get_checkpoint(queue, spawn.task_id, "wait")["status"] == "pending"
+
+    client.set_fake_now(base + timedelta(seconds=15))
+    resumed_run_id = client.claim_tasks(queue)[0]["run_id"]
+    timed_out = client.await_any_event(queue, spawn.task_id, resumed_run_id, "wait", ["a", "b"], 10)
+    assert timed_out == {"should_suspend": False, "event_name": None, "payload": None}
+    checkpoint = client.get_checkpoint(queue, spawn.task_id, "wait")
+    assert checkpoint["status"] == "committed"
+    assert checkpoint["state"] == {"event_name": None, "payload": None}
+
+    client.emit_event(queue, "a", 1)
+    replay = client.await_any_event(queue, spawn.task_id, resumed_run_id, "wait", ["a", "b"], 10)
+    assert replay == {"should_suspend": False, "event_name": None, "payload": None}
+
+
+def test_await_any_event_requires_event_names(client):
+    queue = "any-events-invalid"
+    client.create_queue(queue)
+    spawn = client.spawn_task(queue, "waiter", {})
+    run_id = client.claim_tasks(queue)[0]["run_id"]
+
+    with pytest.raises(psycopg.errors.RaiseException, match="event_names"):
+        client.await_any_event(queue, spawn.task_id, run_id, "wait", [], 10)
