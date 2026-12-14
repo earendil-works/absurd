@@ -402,6 +402,27 @@ class AbsurdTestClient:
             raise AssertionError("await_event returned no rows")
         return row
 
+    def await_any_event(
+        self,
+        queue,
+        task_id,
+        run_id,
+        step_name,
+        event_names,
+        timeout_seconds=None,
+    ):
+        result = self.conn.execute(
+            """
+            select should_suspend, event_name, payload
+            from absurd.await_any_event(%s, %s, %s, %s, %s, %s)
+            """,
+            (queue, task_id, run_id, step_name, event_names, timeout_seconds),
+        )
+        row = _fetchone_dict(result)
+        if row is None:
+            raise AssertionError("await_any_event returned no rows")
+        return row
+
     def emit_event(
         self,
         queue,

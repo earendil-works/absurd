@@ -191,6 +191,62 @@ first emit for a given name wins, subsequent emits are ignored.
 Events can also have **timeouts**.  If the event doesn't arrive before the
 timeout expires, a `TimeoutError` is thrown.
 
+### Waiting for one of several events
+
+A task can also wait for **the first of several events**.  It suspends until
+one of the events is emitted, and gets the name and the payload of that event.
+When one of the events was emitted before the wait, the wait returns at once.
+
+This fits a task that reacts to whatever arrives first, for example the next
+file of a batch.  The task then checks what else is ready, and waits again for
+the events that are still missing.
+
+The timeout of this wait does not throw: the wait returns no event.  The result
+is a checkpoint, so a replay gets the same event, or the same timeout, even
+when one of the events is emitted later.
+
+=== "TypeScript"
+
+    ```typescript
+    const next = await ctx.awaitAnyEvent(
+      ['file.uploaded:a', 'file.uploaded:b'],
+      { timeout: 3600 },
+    );
+    if (next === null) {
+      // the timeout passed first
+    } else {
+      console.log(next.name, next.payload);
+    }
+    ```
+
+=== "Python"
+
+    ```python
+    next_event = ctx.await_any_event(
+        ["file.uploaded:a", "file.uploaded:b"], timeout=3600
+    )
+    if next_event is None:
+        ...  # the timeout passed first
+    else:
+        print(next_event.name, next_event.payload)
+    ```
+
+=== "Go"
+
+    ```go
+    next, err := absurd.AwaitAnyEvent[map[string]any](
+        ctx,
+        []string{"file.uploaded:a", "file.uploaded:b"},
+        absurd.AwaitEventOptions{Timeout: time.Hour},
+    )
+    if err != nil {
+        return err
+    }
+    if next == nil {
+        // the timeout passed first
+    }
+    ```
+
 ## Sleep
 
 Tasks can **sleep** for a duration or until an absolute time.  Sleep suspends

@@ -254,4 +254,112 @@ describe("Event system", () => {
       completed_payload: { stage: "resumed", payload: null },
     });
   });
+
+  test("awaitAnyEvent wakes on the first emitted event only", async () => {
+    const first = randomName("any_first");
+    const second = randomName("any_second");
+
+    absurd.registerTask({ name: "any-waiter" }, async (_params, ctx) => {
+      const received = await ctx.awaitAnyEvent([first, second], {
+        timeout: 60,
+      });
+      return { received };
+    });
+
+    const { taskID, runID } = await absurd.spawn("any-waiter", undefined);
+    await absurd.workBatch("worker1", 60, 1);
+    expect((await ctx.getRun(runID))?.state).toBe("sleeping");
+
+    await absurd.emitEvent(second, { value: 2 });
+    expect((await ctx.getRun(runID))?.state).toBe("pending");
+    await absurd.workBatch("worker1", 60, 1);
+
+    expect(await ctx.getTask(taskID)).toMatchObject({
+      state: "completed",
+      completed_payload: { received: { name: second, payload: { value: 2 } } },
+    });
+
+    await absurd.emitEvent(first, { value: 1 });
+    expect((await ctx.getRun(runID))?.state).toBe("completed");
+    const waits = await ctx.pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM absurd.w_${ctx.queueName}`,
+    );
+    expect(Number(waits.rows[0].count)).toBe(0);
+  });
+
+  test("awaitAnyEvent returns an event emitted before the wait", async () => {
+    const first = randomName("any_pre_first");
+    const second = randomName("any_pre_second");
+    await absurd.emitEvent(first, { data: "pre-emitted" });
+
+    absurd.registerTask({ name: "any-late-waiter" }, async (_params, ctx) => {
+      const received = await ctx.awaitAnyEvent([first, second]);
+      return { received };
+    });
+
+    const { taskID } = await absurd.spawn("any-late-waiter", undefined);
+    await absurd.workBatch("worker1", 60, 1);
+
+    expect(await ctx.getTask(taskID)).toMatchObject({
+      state: "completed",
+      completed_payload: {
+        received: { name: first, payload: { data: "pre-emitted" } },
+      },
+    });
+  });
+
+  test("awaitAnyEvent timeout returns null and is durable on replay", async () => {
+    const first = randomName("any_timeout_first");
+    const second = randomName("any_timeout_second");
+    const baseTime = new Date("2024-05-03T12:00:00Z");
+    await ctx.setFakeNow(baseTime);
+
+    let returnCount = 0;
+
+    absurd.registerTask(
+      { name: "any-timeout-waiter", defaultMaxAttempts: 2 },
+      async (_params, ctx) => {
+        const received = await ctx.awaitAnyEvent([first, second], {
+          stepName: "wait",
+          timeout: 10,
+        });
+        returnCount++;
+        if (returnCount === 1) {
+          throw new Error("Intentional failure");
+        }
+        return { received };
+      },
+    );
+
+    const { taskID, runID } = await absurd.spawn(
+      "any-timeout-waiter",
+      undefined,
+    );
+    await absurd.workBatch("worker1", 60, 1);
+    expect((await ctx.getRun(runID))?.state).toBe("sleeping");
+
+    await ctx.setFakeNow(new Date(baseTime.getTime() + 15 * 1000));
+    await absurd.workBatch("worker1", 60, 1);
+    expect(returnCount).toBe(1);
+
+    const checkpoint = await ctx.pool.query<{ state: unknown; status: string }>(
+      `SELECT state, status FROM absurd.c_${ctx.queueName}
+        WHERE task_id = $1 AND checkpoint_name = 'wait'`,
+      [taskID],
+    );
+    expect(checkpoint.rows).toEqual([
+      { state: { event_name: null, payload: null }, status: "committed" },
+    ]);
+
+    await absurd.emitEvent(first, { value: 1 });
+    await ctx.setFakeNow(new Date(baseTime.getTime() + 3600 * 1000));
+    await absurd.workBatch("worker1", 60, 1);
+    expect(returnCount).toBe(2);
+
+    expect(await ctx.getTask(taskID)).toMatchObject({
+      state: "completed",
+      completed_payload: { received: null },
+      attempts: 2,
+    });
+  });
 });

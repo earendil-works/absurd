@@ -2,10 +2,14 @@ package absurd
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -428,6 +432,111 @@ func AwaitEvent[T any](ctx context.Context, eventName string, options ...AwaitEv
 		return zero[T](), err
 	}
 	return value, nil
+}
+
+// AwaitedEvent is the event that woke an [AwaitAnyEvent] call.
+type AwaitedEvent[T any] struct {
+	Name    string
+	Payload T
+}
+
+// AwaitAnyEvent durably waits for the first of several events and returns
+// its name and payload.
+//
+// If one of the events was already emitted, it returns at once with the
+// earliest emitted one. Otherwise the run suspends until one of the events
+// is emitted or the timeout passes. A timeout is not an error: it returns
+// nil, and the result is checkpointed, so a replay returns nil again even
+// if one of the events is emitted later.
+//
+// The default step name is "$awaitAnyEvent:" followed by the SHA-256 hex
+// digest of the sorted, de-duplicated event names joined with NUL, so the
+// checkpoint name is the same in every SDK.
+func AwaitAnyEvent[T any](ctx context.Context, eventNames []string, options ...AwaitEventOptions) (*AwaitedEvent[T], error) {
+	opts := first(options)
+	task, err := requireTaskContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stepName := opts.StepName
+	if stepName == "" {
+		stepName = awaitAnyEventStepName(eventNames)
+	}
+	checkpointName := task.nextCheckpointName(stepName)
+	raw, found, err := task.lookupCheckpoint(ctx, checkpointName)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return awaitedEventFromCheckpoint[T](raw)
+	}
+	var timeoutSeconds any = nil
+	if opts.Timeout > 0 {
+		timeoutSeconds = durationSeconds(opts.Timeout)
+	} else if opts.Timeout < 0 {
+		timeoutSeconds = 0
+	}
+	namesJSON, err := marshalJSON(eventNames)
+	if err != nil {
+		return nil, err
+	}
+	query, args := task.claim.bind(`SELECT should_suspend, event_name, payload
+        FROM absurd.await_any_event($1, $2, $3, $4, ARRAY(SELECT jsonb_array_elements_text($5::jsonb)), $6)`,
+		task.queueName,
+		task.taskID,
+		task.claim.runID,
+		checkpointName,
+		string(namesJSON),
+		timeoutSeconds,
+	)
+	row := task.client.db.QueryRowContext(ctx, query, args...)
+	var shouldSuspend bool
+	var eventName sql.NullString
+	var payload []byte
+	if err := row.Scan(&shouldSuspend, &eventName, &payload); err != nil {
+		return nil, mapTaskStateError(err)
+	}
+	if shouldSuspend {
+		return nil, errSuspend
+	}
+	state := awaitedEventCheckpoint{Payload: normalizeRawJSON(payload)}
+	if eventName.Valid {
+		state.EventName = &eventName.String
+	}
+	raw, err = marshalJSON(state)
+	if err != nil {
+		return nil, err
+	}
+	task.mu.Lock()
+	task.checkpointCache[checkpointName] = cloneRawJSON(raw)
+	task.mu.Unlock()
+	return awaitedEventFromCheckpoint[T](raw)
+}
+
+type awaitedEventCheckpoint struct {
+	EventName *string         `json:"event_name"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+func awaitAnyEventStepName(eventNames []string) string {
+	names := slices.Compact(slices.Sorted(slices.Values(eventNames)))
+	digest := sha256.Sum256([]byte(strings.Join(names, "\x00")))
+	return "$awaitAnyEvent:" + hex.EncodeToString(digest[:])
+}
+
+func awaitedEventFromCheckpoint[T any](raw json.RawMessage) (*AwaitedEvent[T], error) {
+	var state awaitedEventCheckpoint
+	if err := unmarshalJSON(raw, &state); err != nil {
+		return nil, err
+	}
+	if state.EventName == nil {
+		return nil, nil
+	}
+	event := &AwaitedEvent[T]{Name: *state.EventName}
+	if err := unmarshalJSON(state.Payload, &event.Payload); err != nil {
+		return nil, err
+	}
+	return event, nil
 }
 
 // Heartbeat extends the current run lease.

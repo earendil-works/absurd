@@ -3,6 +3,7 @@
  */
 import * as pg from "pg";
 import * as os from "os";
+import * as crypto from "crypto";
 
 export type Queryable = Pick<pg.Client, "query"> | Pick<pg.PoolClient, "query">;
 
@@ -126,6 +127,8 @@ export type TaskResultSnapshot =
   | { state: "completed"; result: JsonValue | null }
   | { state: "failed"; failure: JsonValue | null }
   | { state: "cancelled" };
+
+export type AwaitedEvent<T = JsonValue> = { name: string; payload: T };
 
 export type TaskHandler<P = any, R = any> = (
   params: P,
@@ -565,6 +568,64 @@ export class TaskContext {
       this.checkpointCache.set(checkpointName, payload);
       this.task.event_payload = null;
       return payload;
+    }
+
+    throw new SuspendTask();
+  }
+
+  /**
+   * Waits for the first of several events and returns its name and payload; optionally sets a custom step name and timeout (seconds).
+   * If one of the events was already emitted, returns the earliest emitted one at once.
+   * @param eventNames Event identifiers to wait for.
+   * @param options.stepName Optional checkpoint name (defaults to $awaitAnyEvent:<sha256 of the sorted, de-duplicated event names>).
+   * @param options.timeout Optional timeout in seconds.
+   * @returns The received event, or null if the timeout passed first. The timeout is durable on replay.
+   */
+  async awaitAnyEvent<T = JsonValue>(
+    eventNames: string[],
+    options?: { stepName?: string; timeout?: number },
+  ): Promise<AwaitedEvent<T> | null> {
+    const stepName = options?.stepName || awaitAnyEventStepName(eventNames);
+    let timeout: number | null = null;
+    if (
+      options?.timeout !== undefined &&
+      Number.isFinite(options?.timeout) &&
+      options?.timeout >= 0
+    ) {
+      timeout = Math.floor(options?.timeout);
+    }
+    const checkpointName = this.getCheckpointName(stepName);
+    const cached = await this.lookupCheckpoint(checkpointName);
+    if (cached !== undefined) {
+      return awaitedEventFromCheckpoint<T>(cached);
+    }
+
+    const result = await queryClaim(
+      this.con,
+      this.task,
+      `SELECT should_suspend, event_name, payload
+        FROM absurd.await_any_event($1, $2, $3, $4, $5, $6)`,
+      [
+        this.queueName,
+        this.task.task_id,
+        this.task.run_id,
+        checkpointName,
+        eventNames,
+        timeout,
+      ],
+    );
+
+    if (result.rows.length === 0) {
+      throw new Error("Failed to await events");
+    }
+
+    const { should_suspend, event_name, payload } = result.rows[0];
+
+    if (!should_suspend) {
+      const state: JsonValue = { event_name, payload };
+      this.checkpointCache.set(checkpointName, state);
+      this.task.event_payload = null;
+      return awaitedEventFromCheckpoint<T>(state);
     }
 
     throw new SuspendTask();
@@ -1446,6 +1507,24 @@ function isTaskStateTerminalError(err: unknown): boolean {
     err instanceof FailedTask ||
     err instanceof LostClaimError
   );
+}
+
+function awaitAnyEventStepName(eventNames: string[]): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update([...new Set(eventNames)].sort().join("\0"))
+    .digest("hex");
+  return `$awaitAnyEvent:${digest}`;
+}
+
+function awaitedEventFromCheckpoint<T>(
+  state: JsonValue,
+): AwaitedEvent<T> | null {
+  const { event_name, payload } = state as {
+    event_name: string | null;
+    payload: T;
+  };
+  return event_name === null ? null : { name: event_name, payload };
 }
 
 // Only a claim acquired with a token may use the fenced overloads.
