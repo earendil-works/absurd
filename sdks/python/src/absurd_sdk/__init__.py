@@ -11,6 +11,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import inspect
 import json
+import math
 import os
 import socket
 import threading
@@ -531,6 +532,26 @@ def _task_result_snapshot_from_json(value: JsonValue) -> TaskResultSnapshot:
     return TaskResultSnapshot(state=state)
 
 
+def _normalize_event_timeout(timeout: Optional[float]) -> Optional[int]:
+    """Return the SQL timeout: None/zero waits forever, negative is immediate."""
+    if timeout is None or timeout == 0:
+        return None
+    if not math.isfinite(timeout):
+        raise ValueError("timeout must be a finite number")
+    if timeout < 0:
+        return 0
+    return math.ceil(timeout)
+
+
+def _normalize_result_timeout_ms(timeout: Optional[float]) -> Optional[float]:
+    """Normalize result polling timeouts consistently across sync and async."""
+    if timeout is None or timeout == 0:
+        return None
+    if not math.isfinite(timeout):
+        raise ValueError("timeout must be a finite number")
+    return max(timeout, 0) * 1000
+
+
 def _evaluate_task_result_poll(
     snapshot: Optional[TaskResultSnapshot],
     task_id: str,
@@ -562,7 +583,7 @@ def _await_task_result_with_backoff(
     timeout: Optional[float] = None,
     on_before_sleep: Optional[Callable[[], None]] = None,
 ) -> TaskResultSnapshot:
-    timeout_ms = None if timeout is None else max(timeout, 0) * 1000
+    timeout_ms = _normalize_result_timeout_ms(timeout)
     started_at = time.monotonic()
     delay_ms = 50.0
 
@@ -584,7 +605,7 @@ async def _await_task_result_with_backoff_async(
     timeout: Optional[float] = None,
     on_before_sleep: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> TaskResultSnapshot:
-    timeout_ms = None if timeout is None else max(timeout, 0) * 1000
+    timeout_ms = _normalize_result_timeout_ms(timeout)
     started_at = time.monotonic()
     delay_ms = 50.0
 
@@ -893,53 +914,47 @@ class TaskContext:
         self,
         event_name: str,
         step_name: Optional[str] = None,
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> JsonValue:
-        """Wait for an event by name and return its payload"""
+        """Wait for an event; JSON null is a payload, not a timeout.
+
+        None and zero wait indefinitely. A negative timeout resolves immediately.
+        """
         step_name = step_name or f"$awaitEvent:{event_name}"
         checkpoint_name = self._get_checkpoint_name(step_name)
-        cached = self._lookup_checkpoint(checkpoint_name)
-
-        if cached is not _CHECKPOINT_NOT_FOUND:
-            return cast(JsonValue, cached)
-
-        if (
-            self._task["wake_event"] == event_name
-            and self._task["event_payload"] is None
-        ):
-            self._task["wake_event"] = None
-            self._task["event_payload"] = None
-            raise TimeoutError(f'Timed out waiting for event "{event_name}"')
-
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
         with _task_state_exception_handling():
             _execute_claim(
                 cursor,
                 self._task,
-                """SELECT should_suspend, payload
-                   FROM absurd.await_event(%s, %s, %s, %s, %s, %s)""",
+                """SELECT should_suspend, resolution, payload
+                   FROM absurd.await_event_with_resolution(%s, %s, %s, %s, %s, %s)""",
                 (
                     self._queue_name,
                     self._task["task_id"],
                     self._task["run_id"],
                     checkpoint_name,
                     event_name,
-                    timeout,
+                    _normalize_event_timeout(timeout),
                 ),
             )
 
         result = cursor.fetchone()
-
         if not result:
             raise Exception("Failed to await event")
 
-        if not result["should_suspend"]:
-            self._checkpoint_cache[checkpoint_name] = result["payload"]
-            self._task["event_payload"] = None
-            return result["payload"]
+        self._task["event_payload"] = None
+        self._task["wake_event"] = None
+        if result["should_suspend"] or result["resolution"] == "pending":
+            raise SuspendTask()
+        if result["resolution"] == "timeout":
+            raise TimeoutError(f'Timed out waiting for event "{event_name}"')
+        if result["resolution"] != "payload":
+            raise Exception(f"Unknown event resolution: {result['resolution']}")
 
-        raise SuspendTask()
+        self._checkpoint_cache[checkpoint_name] = result["payload"]
+        return result["payload"]
 
     def await_task_result(
         self,
@@ -1170,53 +1185,47 @@ class AsyncTaskContext:
         self,
         event_name: str,
         step_name: Optional[str] = None,
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> JsonValue:
-        """Wait for an event by name and return its payload"""
+        """Wait for an event; JSON null is a payload, not a timeout.
+
+        None and zero wait indefinitely. A negative timeout resolves immediately.
+        """
         step_name = step_name or f"$awaitEvent:{event_name}"
         checkpoint_name = self._get_checkpoint_name(step_name)
-        cached = await self._lookup_checkpoint(checkpoint_name)
-
-        if cached is not _CHECKPOINT_NOT_FOUND:
-            return cast(JsonValue, cached)
-
-        if (
-            self._task["wake_event"] == event_name
-            and self._task["event_payload"] is None
-        ):
-            self._task["wake_event"] = None
-            self._task["event_payload"] = None
-            raise TimeoutError(f'Timed out waiting for event "{event_name}"')
-
         cursor = self._conn.cursor(row_factory=dict_row)
         self._codec.configure(cursor)
         with _task_state_exception_handling():
             await _execute_claim(
                 cursor,
                 self._task,
-                """SELECT should_suspend, payload
-                   FROM absurd.await_event(%s, %s, %s, %s, %s, %s)""",
+                """SELECT should_suspend, resolution, payload
+                   FROM absurd.await_event_with_resolution(%s, %s, %s, %s, %s, %s)""",
                 (
                     self._queue_name,
                     self._task["task_id"],
                     self._task["run_id"],
                     checkpoint_name,
                     event_name,
-                    timeout,
+                    _normalize_event_timeout(timeout),
                 ),
             )
 
         result = await cursor.fetchone()
-
         if not result:
             raise Exception("Failed to await event")
 
-        if not result["should_suspend"]:
-            self._checkpoint_cache[checkpoint_name] = result["payload"]
-            self._task["event_payload"] = None
-            return result["payload"]
+        self._task["event_payload"] = None
+        self._task["wake_event"] = None
+        if result["should_suspend"] or result["resolution"] == "pending":
+            raise SuspendTask()
+        if result["resolution"] == "timeout":
+            raise TimeoutError(f'Timed out waiting for event "{event_name}"')
+        if result["resolution"] != "payload":
+            raise Exception(f"Unknown event resolution: {result['resolution']}")
 
-        raise SuspendTask()
+        self._checkpoint_cache[checkpoint_name] = result["payload"]
+        return result["payload"]
 
     async def await_task_result(
         self,

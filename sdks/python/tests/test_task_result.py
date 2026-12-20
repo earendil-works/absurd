@@ -3,6 +3,7 @@ import json
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
@@ -63,6 +64,71 @@ def test_await_task_result_times_out(conn, queue_name):
 
     with pytest.raises(TimeoutError):
         client.await_task_result(spawned["task_id"], timeout=0.05)
+
+
+def test_await_task_result_timeout_validation_and_cancellation(
+    conn, db_dsn, queue_name
+):
+    queue = queue_name("task_result_cancel_waiter")
+    client = Absurd(conn, queue_name=queue)
+    client.create_queue()
+    spawned = client.spawn("never-finishes", {}, queue=queue)
+
+    with pytest.raises(TimeoutError):
+        client.await_task_result(spawned["task_id"], timeout=-1)
+    for invalid in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            client.await_task_result(spawned["task_id"], timeout=invalid)
+
+    observer = Absurd(db_dsn, queue_name=queue)
+    results = []
+
+    def wait_for_result():
+        result = observer.await_task_result(spawned["task_id"], timeout=2)
+        results.append(result)
+        assert result.state == "cancelled"
+
+    thread = threading.Thread(target=wait_for_result)
+    thread.start()
+    time.sleep(0.1)
+    client.cancel_task(spawned["task_id"])
+    thread.join(timeout=3)
+    observer.close()
+    assert not thread.is_alive()
+    assert results == [TaskResultSnapshot(state="cancelled")]
+    assert client.await_task_result(spawned["task_id"], timeout=0).state == "cancelled"
+
+
+def test_await_task_result_returns_terminal_claim_expiry(db_dsn, conn, queue_name):
+    queue = queue_name("task_result_claim_expiry")
+    client = Absurd(conn, queue_name=queue)
+    client.create_queue()
+    base = datetime(2024, 9, 1, tzinfo=timezone.utc)
+    conn.execute("select set_config('absurd.fake_now', %s, false)", (base.isoformat(),))
+    spawned = client.spawn("expires", {}, queue=queue, max_attempts=1)
+    client.claim_tasks(worker_id="short-lease", claim_timeout=1)
+
+    observer = Absurd(db_dsn, queue_name=queue)
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(
+            observer.await_task_result(spawned["task_id"], timeout=2)
+        )
+    )
+    thread.start()
+    time.sleep(0.1)
+    conn.execute(
+        "select set_config('absurd.fake_now', %s, false)",
+        ((base + timedelta(seconds=2)).isoformat(),),
+    )
+    client.work_batch(worker_id="sweeper", claim_timeout=1)
+    thread.join(timeout=3)
+    observer.close()
+
+    assert not thread.is_alive()
+    assert len(results) == 1
+    assert results[0].state == "failed"
+    assert results[0].failure["name"] == "$ClaimTimeout"
 
 
 def test_task_context_await_task_result_waits_for_terminal_state(

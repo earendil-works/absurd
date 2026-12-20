@@ -100,6 +100,13 @@ def test_event_resume_rotates_even_without_a_timeout(client):
     client.emit_event("claims", "ready", 42)
     resumed, current = _claim(conn, True)
     assert resumed == run and current and current != token
+    # Even an already-recorded payload cannot bypass the claim fence.
+    with pytest.raises(psycopg.Error) as exc, conn.transaction():
+        conn.execute(
+            "select * from absurd.await_event_with_resolution('claims', %s, %s, 'step', 'ready', null, %s)",
+            (task.task_id, run, token),
+        )
+    assert exc.value.sqlstate == "AB004"
     assert conn.execute(
         "select * from absurd.await_event('claims', %s, %s, 'step', 'ready', null, %s)",
         (task.task_id, run, current),

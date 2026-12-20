@@ -3,7 +3,15 @@
 from datetime import datetime, timezone, timedelta
 from psycopg import sql
 
-from absurd_sdk import Absurd, JsonObject, TimeoutError
+from absurd_sdk import Absurd, JsonObject, TimeoutError, _normalize_event_timeout
+
+
+def test_event_timeout_normalization_is_consistent():
+    assert _normalize_event_timeout(None) is None
+    assert _normalize_event_timeout(0) is None
+    assert _normalize_event_timeout(-1) == 0
+    assert _normalize_event_timeout(0.5) == 1
+    assert _normalize_event_timeout(1.5) == 2
 
 
 def _set_fake_now(conn, fake_time):
@@ -233,43 +241,67 @@ def test_multiple_tasks_can_await_same_event(conn, queue_name):
         assert task["completed_payload"] == {"taskNum": i + 1, "received": payload}
 
 
-def test_await_event_timeout_does_not_recreate_wait_on_resume(conn, queue_name):
-    """Test that awaitEvent timeout does not recreate wait registration on resume"""
-    queue = queue_name("timeout_no_loop")
+def test_await_event_timeout_is_durable_across_retry(conn, queue_name):
+    queue = queue_name("timeout_durable")
     client = Absurd(conn, queue_name=queue)
     client.create_queue()
 
-    event_name = f"timeout_no_loop_{queue}"
+    event_name = f"timeout_durable_{queue}"
     base_time = datetime(2024, 5, 2, 11, 0, 0, tzinfo=timezone.utc)
     _set_fake_now(conn, base_time)
+    calls = 0
 
-    @client.register_task("timeout-no-loop")
-    def timeout_no_loop_task(params, ctx):
+    @client.register_task("timeout-durable", default_max_attempts=2)
+    def timeout_durable_task(params, ctx):
+        nonlocal calls
+        calls += 1
         try:
             ctx.await_event(event_name, step_name="wait", timeout=10)
             return {"stage": "unexpected"}
         except TimeoutError:
-            payload = ctx.await_event(event_name, step_name="wait", timeout=10)
-            return {"stage": "resumed", "payload": payload}
+            if ctx.attempt == 1:
+                raise RuntimeError("retry the recorded timeout")
+            return {"stage": "resumed", "payload": None}
 
-    spawned = client.spawn("timeout-no-loop", None)
+    spawned = client.spawn("timeout-durable", None)
     client.work_batch("worker-timeout", 60, 1)
-
-    wait_count_query = sql.SQL("SELECT COUNT(*) FROM absurd.{table}").format(
-        table=sql.Identifier(f"w_{queue}")
-    )
-    wait_count = conn.execute(wait_count_query).fetchone()[0]
-    assert wait_count == 1
+    assert calls == 1
 
     _set_fake_now(conn, base_time + timedelta(seconds=15))
     client.work_batch("worker-timeout", 60, 1)
+    assert calls == 2
+    client.work_batch("worker-timeout", 60, 1)
+    assert calls == 3
 
-    wait_count_after = conn.execute(wait_count_query).fetchone()[0]
-    assert wait_count_after == 0
+    wait_count = conn.execute(
+        sql.SQL("SELECT COUNT(*) FROM absurd.{table}").format(
+            table=sql.Identifier(f"w_{queue}")
+        )
+    ).fetchone()[0]
+    assert wait_count == 0
+    assert _get_task(conn, queue, spawned["task_id"]) == {
+        "state": "completed",
+        "completed_payload": {"stage": "resumed", "payload": None},
+    }
 
-    run = _get_run(conn, queue, spawned["run_id"])
-    assert run["state"] == "completed"
 
-    task = _get_task(conn, queue, spawned["task_id"])
-    assert task["state"] == "completed"
-    assert task["completed_payload"] == {"stage": "resumed", "payload": None}
+def test_await_event_json_null_is_a_payload(conn, queue_name):
+    queue = queue_name("json_null")
+    client = Absurd(conn, queue_name=queue)
+    client.create_queue()
+    event_name = f"json_null_{queue}"
+
+    @client.register_task("json-null-waiter")
+    def json_null_waiter(params, ctx):
+        payload = ctx.await_event(event_name, step_name="wait", timeout=10)
+        return {"payload": payload, "received": True}
+
+    spawned = client.spawn("json-null-waiter", None)
+    client.work_batch("worker", 60, 1)
+    client.emit_event(event_name, None)
+    client.work_batch("worker", 60, 1)
+
+    assert _get_task(conn, queue, spawned["task_id"]) == {
+        "state": "completed",
+        "completed_payload": {"payload": None, "received": True},
+    }

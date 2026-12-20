@@ -136,8 +136,10 @@ const snapshot = await app.fetchTaskResult(taskID);
 
 ### `app.awaitTaskResult(taskID, options?)`
 
-Polls until the task reaches a terminal state (`completed`, `failed`,
-`cancelled`). Throws `TimeoutError` if `options.timeout` is reached.
+Polls with bounded exponential backoff (50ms up to 1s) until the task reaches
+a terminal state (`completed`, `failed`, `cancelled`). An unset or zero timeout
+waits indefinitely, a negative timeout throws `TimeoutError` immediately, and
+a positive timeout bounds the wait. `NaN` and infinities are invalid.
 
 ```typescript
 const final = await app.awaitTaskResult(taskID, { timeout: 30 });
@@ -232,7 +234,11 @@ const payload = await ctx.awaitEvent('order.shipped', {
 });
 ```
 
-Throws `TimeoutError` if the timeout expires before the event arrives.
+Throws `TimeoutError` if the recorded resolution is a timeout. JSON `null` is a
+payload, not a timeout. Resolution and the original deadline are durable across
+replay and retry. An unset or zero timeout waits indefinitely, a negative timeout
+times out immediately, and a positive timeout is rounded up to whole seconds.
+`NaN` and infinities are invalid.
 
 ### `ctx.awaitTaskResult(taskID, options?)`
 

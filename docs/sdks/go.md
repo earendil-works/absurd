@@ -410,8 +410,11 @@ if snapshot != nil {
 
 ### `app.AwaitTaskResult(ctx, queueName, taskID, options...)`
 
-Polls until the task reaches a terminal state (`completed`, `failed`,
-`cancelled`). Returns a `TimeoutError` if the timeout is reached.
+Polls with bounded exponential backoff (50ms up to 1s) until the task reaches
+a terminal state (`completed`, `failed`, `cancelled`). An unset or zero timeout
+waits indefinitely, a negative timeout returns `TimeoutError` immediately, and
+a positive timeout bounds the wait. Terminal cancellation, failure, and claim
+expiry are returned as snapshots rather than leaving the waiter suspended.
 
 ```go
 final, err := app.AwaitTaskResult(
@@ -512,7 +515,11 @@ if err := absurd.SleepUntil(
 
 ### `absurd.AwaitEvent(ctx, eventName, options...)`
 
-Suspend until a named event is emitted.  Returns the event payload.
+Suspend until a named event is emitted and return its payload without holding a
+worker slot. JSON `null` is returned as a payload and is distinct from
+`TimeoutError`. Resolution is durable across replay and retry. An unset or zero
+`Timeout` waits indefinitely, a negative duration times out immediately, and a
+positive duration is rounded up to whole seconds.
 
 ```go
 type ShipmentEvent struct {

@@ -188,8 +188,18 @@ first emit for a given name wins, subsequent emits are ignored.
     _ = shipment
     ```
 
-Events can also have **timeouts**.  If the event doesn't arrive before the
+Events can also have **timeouts**. If the event doesn't arrive before the
 timeout expires, a `TimeoutError` is thrown.
+
+Each logical `(task, step)` wait records its first resolution durably: either
+`payload` (including a JSON `null` payload) or `timeout`. Replay and retry return
+that same record and reuse the original deadline; they never restart a timeout.
+Emit and timeout resolution serialize on the wait record, so the first recorded
+resolution wins. If emit wins just after a deadline but before timeout resolution
+is recorded, its payload wins; once a timeout is recorded, a late emit cannot
+replace it. Separate waiters resolve independently: an emission broadcasts to
+all still-pending waiters, while a future distinct wait can consume the cached
+first emission. Event suspension releases the worker slot.
 
 ## Sleep
 

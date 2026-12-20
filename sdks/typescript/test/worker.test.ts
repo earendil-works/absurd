@@ -110,7 +110,9 @@ describe("Worker", () => {
       expect(claimSpy.mock.calls.length).toBeGreaterThan(initialCallCount);
     });
 
-    // Release any remaining tasks so the worker can shut down
+    // Wait until the final task has installed its release listener. Releasing
+    // as soon as claimTasks is called can otherwise strand that task forever.
+    await vi.waitFor(() => expect(atGate.size).toBe(1));
     gate.emit("release");
     await worker.close();
   });

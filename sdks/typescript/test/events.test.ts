@@ -209,49 +209,103 @@ describe("Event system", () => {
     }
   });
 
-  test("awaitEvent timeout does not recreate wait on resume", async () => {
-    const eventName = randomName("timeout_no_loop");
-    const baseTime = new Date("2024-05-02T11:00:00Z");
+  test("awaitEvent rounds positive sub-second timeouts up", async () => {
+    const eventName = randomName("subsecond_timeout");
+    const baseTime = new Date("2024-05-02T10:00:00Z");
     await ctx.setFakeNow(baseTime);
+    let calls = 0;
 
-    absurd.registerTask({ name: "timeout-no-loop" }, async (_params, ctx) => {
+    absurd.registerTask({ name: "subsecond-timeout" }, async (_params, ctx) => {
+      calls += 1;
       try {
-        await ctx.awaitEvent(eventName, { stepName: "wait", timeout: 10 });
-        return { stage: "unexpected" };
+        await ctx.awaitEvent(eventName, { stepName: "wait", timeout: 0.5 });
+        return { timedOut: false };
       } catch (err) {
-        if (err instanceof TimeoutError) {
-          const payload = await ctx.awaitEvent(eventName, {
-            stepName: "wait",
-            timeout: 10,
-          });
-          return { stage: "resumed", payload };
-        }
+        if (err instanceof TimeoutError) return { timedOut: true };
         throw err;
       }
     });
 
-    const { taskID, runID } = await absurd.spawn("timeout-no-loop", undefined);
-    await absurd.workBatch("worker-timeout", 60, 1);
+    const { taskID } = await absurd.spawn("subsecond-timeout", undefined);
+    await absurd.workBatch("worker", 60, 1);
+    expect(calls).toBe(1);
 
-    const waitCount = await ctx.pool.query<{ count: string }>(
+    await ctx.setFakeNow(new Date(baseTime.getTime() + 500));
+    await absurd.workBatch("worker", 60, 1);
+    expect(calls).toBe(1);
+
+    await ctx.setFakeNow(new Date(baseTime.getTime() + 1001));
+    await absurd.workBatch("worker", 60, 1);
+    expect(calls).toBe(2);
+    expect(await ctx.getTask(taskID)).toMatchObject({
+      state: "completed",
+      completed_payload: { timedOut: true },
+    });
+  });
+
+  test("awaitEvent timeout is durable across retry", async () => {
+    const eventName = randomName("timeout_durable");
+    const baseTime = new Date("2024-05-02T11:00:00Z");
+    await ctx.setFakeNow(baseTime);
+    let calls = 0;
+
+    absurd.registerTask(
+      { name: "timeout-durable", defaultMaxAttempts: 2 },
+      async (_params, ctx) => {
+        calls += 1;
+        try {
+          await ctx.awaitEvent(eventName, { stepName: "wait", timeout: 10 });
+          return { stage: "unexpected" };
+        } catch (err) {
+          if (err instanceof TimeoutError) {
+            if (ctx.attempt === 1) {
+              throw new Error("retry the recorded timeout");
+            }
+            return { stage: "resumed", payload: null };
+          }
+          throw err;
+        }
+      },
+    );
+
+    const { taskID } = await absurd.spawn("timeout-durable", undefined);
+    await absurd.workBatch("worker-timeout", 60, 1);
+    expect(calls).toBe(1);
+
+    await ctx.setFakeNow(new Date(baseTime.getTime() + 15_000));
+    await absurd.workBatch("worker-timeout", 60, 1);
+    expect(calls).toBe(2);
+    await absurd.workBatch("worker-timeout", 60, 1);
+    expect(calls).toBe(3);
+
+    const waits = await ctx.pool.query<{ count: string }>(
       `SELECT COUNT(*)::text AS count FROM absurd.w_${ctx.queueName}`,
     );
-    expect(Number(waitCount.rows[0].count)).toBe(1);
-
-    await ctx.setFakeNow(new Date(baseTime.getTime() + 15 * 1000));
-    await absurd.workBatch("worker-timeout", 60, 1);
-
-    const waitCountAfter = await ctx.pool.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM absurd.w_${ctx.queueName}`,
-    );
-    expect(Number(waitCountAfter.rows[0].count)).toBe(0);
-
-    const run = await ctx.getRun(runID);
-    expect(run?.state).toBe("completed");
-
+    expect(Number(waits.rows[0].count)).toBe(0);
     expect(await ctx.getTask(taskID)).toMatchObject({
       state: "completed",
       completed_payload: { stage: "resumed", payload: null },
+    });
+  });
+
+  test("awaitEvent returns JSON null as a payload", async () => {
+    const eventName = randomName("json_null");
+    absurd.registerTask({ name: "json-null-waiter" }, async (_params, ctx) => {
+      const payload = await ctx.awaitEvent(eventName, {
+        stepName: "wait",
+        timeout: 10,
+      });
+      return { payload, received: true };
+    });
+
+    const { taskID } = await absurd.spawn("json-null-waiter", undefined);
+    await absurd.workBatch("worker", 60, 1);
+    await absurd.emitEvent(eventName, null);
+    await absurd.workBatch("worker", 60, 1);
+
+    expect(await ctx.getTask(taskID)).toMatchObject({
+      state: "completed",
+      completed_payload: { payload: null, received: true },
     });
   });
 });

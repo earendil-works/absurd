@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestClientTasks(t *testing.T) {
@@ -42,6 +43,22 @@ type fakeSQLStateError struct {
 
 func (e *fakeSQLStateError) Error() string    { return "fake sql state error" }
 func (e *fakeSQLStateError) SQLState() string { return e.state }
+
+func TestDurationSecondsRoundsPositiveTimeoutsUp(t *testing.T) {
+	for _, test := range []struct {
+		duration time.Duration
+		want     int
+	}{
+		{duration: time.Nanosecond, want: 1},
+		{duration: 500 * time.Millisecond, want: 1},
+		{duration: time.Second, want: 1},
+		{duration: 1500 * time.Millisecond, want: 2},
+	} {
+		if got := durationSeconds(test.duration); got != test.want {
+			t.Errorf("durationSeconds(%s) = %d, want %d", test.duration, got, test.want)
+		}
+	}
+}
 
 func TestMapTaskStateError(t *testing.T) {
 	cancelled := mapTaskStateError(fmt.Errorf("wrapped: %w", &fakeSQLStateError{state: "AB001"}))

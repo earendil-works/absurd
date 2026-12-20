@@ -364,6 +364,9 @@ func SleepUntil(ctx context.Context, stepName string, wakeAt time.Time) error {
 }
 
 // AwaitEvent durably waits for an event and returns its payload.
+// An unset or zero timeout waits indefinitely; a negative timeout resolves
+// immediately as a TimeoutError. JSON null is returned as a payload and is
+// distinct from a timeout.
 func AwaitEvent[T any](ctx context.Context, eventName string, options ...AwaitEventOptions) (T, error) {
 	opts := first(options)
 	task, err := requireTaskContext(ctx)
@@ -375,25 +378,14 @@ func AwaitEvent[T any](ctx context.Context, eventName string, options ...AwaitEv
 		stepName = "$awaitEvent:" + eventName
 	}
 	checkpointName := task.nextCheckpointName(stepName)
-	raw, found, err := task.lookupCheckpoint(ctx, checkpointName)
-	if err != nil {
-		return zero[T](), err
-	}
-	if found {
-		var value T
-		if err := unmarshalJSON(raw, &value); err != nil {
-			return zero[T](), err
-		}
-		return value, nil
-	}
 	var timeoutSeconds any = nil
 	if opts.Timeout > 0 {
 		timeoutSeconds = durationSeconds(opts.Timeout)
 	} else if opts.Timeout < 0 {
 		timeoutSeconds = 0
 	}
-	query, args := task.claim.bind(`SELECT should_suspend, payload
-        FROM absurd.await_event($1, $2, $3, $4, $5, $6)`,
+	query, args := task.claim.bind(`SELECT should_suspend, resolution, payload
+        FROM absurd.await_event_with_resolution($1, $2, $3, $4, $5, $6)`,
 		task.queueName,
 		task.taskID,
 		task.claim.runID,
@@ -403,31 +395,39 @@ func AwaitEvent[T any](ctx context.Context, eventName string, options ...AwaitEv
 	)
 	row := task.client.db.QueryRowContext(ctx, query, args...)
 	var shouldSuspend bool
+	var resolution string
 	var payload []byte
-	if err := row.Scan(&shouldSuspend, &payload); err != nil {
+	if err := row.Scan(&shouldSuspend, &resolution, &payload); err != nil {
 		return zero[T](), mapTaskStateError(err)
 	}
-	if shouldSuspend {
+	if shouldSuspend || resolution == "pending" {
 		return zero[T](), errSuspend
 	}
-	if payload == nil {
-		task.mu.Lock()
-		task.wakeEvent = ""
-		task.eventRaw = nil
-		task.mu.Unlock()
-		return zero[T](), newTimeoutError(`timed out waiting for event %q`, eventName)
-	}
-	raw = normalizeRawJSON(payload)
+
 	task.mu.Lock()
-	task.checkpointCache[checkpointName] = cloneRawJSON(raw)
 	task.wakeEvent = ""
 	task.eventRaw = nil
 	task.mu.Unlock()
-	var value T
-	if err := unmarshalJSON(raw, &value); err != nil {
-		return zero[T](), err
+
+	switch resolution {
+	case "timeout":
+		return zero[T](), newTimeoutError(`timed out waiting for event %q`, eventName)
+	case "payload":
+		if payload == nil {
+			return zero[T](), fmt.Errorf("absurd: recorded event payload for %q is SQL NULL", eventName)
+		}
+		raw := normalizeRawJSON(payload)
+		task.mu.Lock()
+		task.checkpointCache[checkpointName] = cloneRawJSON(raw)
+		task.mu.Unlock()
+		var value T
+		if err := unmarshalJSON(raw, &value); err != nil {
+			return zero[T](), err
+		}
+		return value, nil
+	default:
+		return zero[T](), fmt.Errorf("absurd: unknown event resolution %q", resolution)
 	}
-	return value, nil
 }
 
 // Heartbeat extends the current run lease.

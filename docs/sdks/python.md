@@ -158,8 +158,10 @@ if snapshot is not None:
 
 ### `await_task_result(task_id, timeout=None, queue_name=None)`
 
-Polls until the task reaches a terminal state (`completed`, `failed`,
-`cancelled`). Raises `TimeoutError` if `timeout` is reached.
+Polls with bounded exponential backoff (50ms up to 1s) until the task reaches
+a terminal state (`completed`, `failed`, `cancelled`). `None` or zero waits
+indefinitely, a negative timeout raises `TimeoutError` immediately, and a
+positive timeout bounds the wait. `NaN` and infinities raise `ValueError`.
 
 ```python
 final = app.await_task_result(task_id, timeout=30)
@@ -267,7 +269,11 @@ Suspend until a named event is emitted.  Returns the event payload.
 payload = ctx.await_event("order.shipped", timeout=86400)
 ```
 
-Raises `TimeoutError` if the timeout expires.
+Raises `TimeoutError` if the recorded resolution is a timeout. JSON `null` is a
+payload, not a timeout. Resolution and the original deadline are durable across
+replay and retry. `None` or zero waits indefinitely, a negative timeout times out
+immediately, and a positive timeout is rounded up to whole seconds. `NaN` and
+infinities raise `ValueError`.
 
 #### `ctx.await_task_result(task_id, queue_name=None, timeout=None, step_name=None)`
 

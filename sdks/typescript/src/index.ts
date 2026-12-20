@@ -7,12 +7,7 @@ import * as os from "os";
 export type Queryable = Pick<pg.Client, "query"> | Pick<pg.PoolClient, "query">;
 
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
 
 export interface RetryStrategy {
@@ -114,12 +109,7 @@ export interface SpawnResult {
 }
 
 export type TaskResultState =
-  | "pending"
-  | "running"
-  | "sleeping"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  "pending" | "running" | "sleeping" | "completed" | "failed" | "cancelled";
 
 export type TaskResultSnapshot =
   | { state: "pending" | "running" | "sleeping" }
@@ -506,45 +496,38 @@ export class TaskContext {
 
   /**
    * Waits for an event by name and returns its payload; optionally sets a custom step name and timeout (seconds).
+   * An unset or zero timeout waits indefinitely; a negative timeout resolves immediately.
    * @param eventName Event identifier to wait for.
    * @param options.stepName Optional checkpoint name (defaults to $awaitEvent:<eventName>).
    * @param options.timeout Optional timeout in seconds.
-   * @throws TimeoutError If the event is not received before the timeout.
+   * @throws TimeoutError If the recorded event resolution is a timeout.
    */
   async awaitEvent(
     eventName: string,
     options?: { stepName?: string; timeout?: number },
   ): Promise<JsonValue> {
-    // the default step name is derived from the event name.
     const stepName = options?.stepName || `$awaitEvent:${eventName}`;
     let timeout: number | null = null;
-    if (
-      options?.timeout !== undefined &&
-      Number.isFinite(options?.timeout) &&
-      options?.timeout >= 0
-    ) {
-      timeout = Math.floor(options?.timeout);
+    const requestedTimeout = options?.timeout;
+    if (requestedTimeout !== undefined) {
+      if (
+        typeof requestedTimeout !== "number" ||
+        !Number.isFinite(requestedTimeout)
+      ) {
+        throw new Error("timeout must be a finite number");
+      }
+      if (requestedTimeout < 0) {
+        timeout = 0;
+      } else if (requestedTimeout > 0) {
+        timeout = Math.ceil(requestedTimeout);
+      }
     }
     const checkpointName = this.getCheckpointName(stepName);
-    const cached = await this.lookupCheckpoint(checkpointName);
-    if (cached !== undefined) {
-      return cached as JsonValue;
-    }
-    if (
-      this.task.wake_event === eventName &&
-      (this.task.event_payload === null ||
-        this.task.event_payload === undefined)
-    ) {
-      this.task.wake_event = null;
-      this.task.event_payload = null;
-      throw new TimeoutError(`Timed out waiting for event "${eventName}"`);
-    }
-
     const result = await queryClaim(
       this.con,
       this.task,
-      `SELECT should_suspend, payload
-        FROM absurd.await_event($1, $2, $3, $4, $5, $6)`,
+      `SELECT should_suspend, resolution, payload
+        FROM absurd.await_event_with_resolution($1, $2, $3, $4, $5, $6)`,
       [
         this.queueName,
         this.task.task_id,
@@ -559,15 +542,22 @@ export class TaskContext {
       throw new Error("Failed to await event");
     }
 
-    const { should_suspend, payload } = result.rows[0];
+    const { should_suspend, resolution, payload } = result.rows[0];
+    this.task.event_payload = null;
+    this.task.wake_event = null;
 
-    if (!should_suspend) {
-      this.checkpointCache.set(checkpointName, payload);
-      this.task.event_payload = null;
-      return payload;
+    if (should_suspend || resolution === "pending") {
+      throw new SuspendTask();
+    }
+    if (resolution === "timeout") {
+      throw new TimeoutError(`Timed out waiting for event "${eventName}"`);
+    }
+    if (resolution !== "payload") {
+      throw new Error(`Unknown event resolution: ${String(resolution)}`);
     }
 
-    throw new SuspendTask();
+    this.checkpointCache.set(checkpointName, payload);
+    return payload;
   }
 
   /**
@@ -1562,15 +1552,14 @@ function isTerminalTaskState(state: TaskResultState): boolean {
 }
 
 function normalizeTimeoutSecondsToMs(timeoutSeconds?: number): number | null {
-  if (timeoutSeconds === undefined || timeoutSeconds === Infinity) {
+  if (timeoutSeconds === undefined || timeoutSeconds === 0) {
     return null;
   }
-  if (
-    typeof timeoutSeconds !== "number" ||
-    Number.isNaN(timeoutSeconds) ||
-    timeoutSeconds < 0
-  ) {
-    throw new Error("timeout must be a finite non-negative number");
+  if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds)) {
+    throw new Error("timeout must be a finite number");
+  }
+  if (timeoutSeconds < 0) {
+    return 0;
   }
   return Math.floor(timeoutSeconds * 1000);
 }

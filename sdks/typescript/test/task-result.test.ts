@@ -59,23 +59,27 @@ describe("Task result APIs", () => {
     ).rejects.toHaveProperty("name", "TimeoutError");
   });
 
-  test("awaitTaskResult rejects invalid timeout values", async () => {
+  test("awaitTaskResult validates timeout values consistently", async () => {
     absurd.registerTask({ name: "await-invalid-timeout" }, async () => ({
       ok: true,
     }));
     const spawned = await absurd.spawn("await-invalid-timeout", {});
 
-    await expect(
-      absurd.awaitTaskResult(spawned.taskID, {
-        timeout: Number.NaN,
-      }),
-    ).rejects.toThrow("timeout must be a finite non-negative number");
+    for (const timeout of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        absurd.awaitTaskResult(spawned.taskID, { timeout }),
+      ).rejects.toThrow("timeout must be a finite number");
+    }
 
     await expect(
-      absurd.awaitTaskResult(spawned.taskID, {
-        timeout: -1,
-      }),
-    ).rejects.toThrow("timeout must be a finite non-negative number");
+      absurd.awaitTaskResult(spawned.taskID, { timeout: -1 }),
+    ).rejects.toHaveProperty("name", "TimeoutError");
+
+    await absurd.workBatch("worker", 60, 1);
+    const zeroTimeoutSnapshot = await absurd.awaitTaskResult(spawned.taskID, {
+      timeout: 0,
+    });
+    expect(zeroTimeoutSnapshot).toMatchObject({ state: "completed" });
   });
 
   test("awaitTaskResult resolves once task completes", async () => {
@@ -101,6 +105,17 @@ describe("Task result APIs", () => {
     } finally {
       await worker.close();
     }
+  });
+
+  test("awaitTaskResult returns when the task is cancelled", async () => {
+    absurd.registerTask({ name: "await-cancelled" }, async () => ({
+      ok: true,
+    }));
+    const spawned = await absurd.spawn("await-cancelled", {});
+    const waiting = absurd.awaitTaskResult(spawned.taskID, { timeout: 2 });
+    await ctx.sleep(100);
+    await absurd.cancelTask(spawned.taskID);
+    expect(await waiting).toMatchObject({ state: "cancelled" });
   });
 
   test("task context awaitTaskResult polls child task to completion in another queue", async () => {

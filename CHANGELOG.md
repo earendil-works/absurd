@@ -4,6 +4,9 @@ This contains the changes between releases.
 
 # Unreleased
 
+* Made event wait resolution durable per `(task, step)`: payload (including JSON `null`) and timeout are distinct recorded outcomes, replay/retry reuses the original deadline, and emit-versus-timeout races use first-recorded-resolution-wins semantics. Added `await_event_with_resolution` for SDKs while retaining the two-column `await_event` compatibility wrappers. Existing queues are upgraded by the idempotent `0.5.1-main` migration; historical timeouts that older versions did not record cannot be reconstructed.
+* Aligned SDK timeout behavior: unset/zero waits indefinitely, negative times out immediately, positive event timeouts round up to whole seconds, and non-finite numbers are rejected. TypeScript and Python previously treated zero as an immediate result-wait timeout; this is a behavior change. Public event methods still return a payload or throw/return `TimeoutError`.
+* Bounded claim-time event-timeout resolution, preserved pending waits during event cleanup, aligned checkpoint/event lock ordering, and refreshed the claim clock after maintenance so immediate retries are visible to the same claim call. Terminal result waiters return completed, failed, and cancelled snapshots.
 * Added per-claim tokens to prevent stale workers from updating a run after it is reclaimed. The Go, Python and TypeScript SDKs detect support on first poll. Restart workers that polled an older schema after upgrading the database.  #144
 * Fixed the Python SDK's async client to reconnect when its owned connection was interrupted (e.g. by an idle timeout or a server restart) instead of failing every later call with "the connection is closed".  #141
 * Fixed the Python SDK's asynchronous worker to refill free concurrency slots instead of waiting for every task in a claimed batch to finish, so a slow task no longer idles the remaining slots.  #137
