@@ -1,6 +1,6 @@
 ---
 name: absurd
-description: Debug and operate Absurd durable workflows with absurdctl. Use when working with Absurd queues, tasks, runs, events, retries, schema setup, or when a user wants to inspect, spawn, retry, cancel, or wake workflows.
+description: Debug and operate Absurd durable workflows with absurdctl. Use when working with Absurd queues, tasks, runs, events, retries, queue policies, partitions, or schema setup, or when a user wants to inspect, spawn, retry, cancel, or wake workflows.
 license: Apache-2.0
 ---
 
@@ -10,11 +10,11 @@ Use this skill when the project uses **Absurd**, the Postgres-native durable wor
 
 ## Tiny mental model
 
-- A **queue** is a namespace of Absurd tables (`t_`, `r_`, `c_`, `e_`, `w_`).
+- A **queue** is a namespace of Absurd tables (`t_`, `r_`, `c_`, `e_`, `w_`, plus `i_` and weekly/default partitions for partitioned queues).
 - A **task** is the durable workflow instance.
 - A **run** is one execution attempt of a task.
 - A **step** is a checkpoint. Completed step results are stored as JSON.
-- **Sleeping** tasks are usually waiting for time or an event.
+- **Sleeping** tasks are waiting for time, waiting for an event, or deferred by a worker that did not recognize the task name.
 - **Events** wake waiting tasks. Event payloads are cached; first emit wins.
 
 Important distinction:
@@ -24,7 +24,7 @@ Important distinction:
 
 ## First: make sure `absurdctl` works
 
-If `absurdctl` is not on `PATH`, check whether you are inside a repo checkout and, if so, use:
+If `absurdctl` is not on `PATH`, you can run it via `uvx absurdctl ...`, or check whether you are inside a repo checkout and use:
 
 ```bash
 export PATH="$PWD:$PATH"
@@ -99,6 +99,7 @@ absurdctl dump-task --run-id=<run-id>
 2. Look for the wait reason:
    - sleeping until a timestamp
    - waiting for an event name
+   - deferred (~15-30s) because a worker on that queue does not have that task name registered (common during rolling deploys or with a typoed task name)
 3. If it is waiting for an event and the user wants it resumed, emit that event.
 
 ### If a task is `running`
@@ -111,9 +112,9 @@ absurdctl dump-task --run-id=<run-id>
 
 Do not assume you need to start or modify a worker.
 
-- If a spawned task moves from `pending` to `sleeping`, `running`, or `completed`, a worker is already active.
+- If a spawned task moves from `pending` to `sleeping`, `running`, or `completed`, a worker is active on that queue (note: repeated short sleeps with no checkpoints can mean the worker does not recognize that task name).
 - If tasks remain `pending`, then investigate whether a worker for that queue is actually running.
-- Only inspect Python / TypeScript runtime details when the task state suggests a worker problem or the user asks for code changes.
+- Only inspect Python / TypeScript / Go runtime details when the task state suggests a worker problem or the user asks for code changes.
 
 ### If you need the implementation
 
@@ -129,6 +130,12 @@ Python:
 
 ```bash
 rg -n "register_task\(|@.*register_task|['\"]<task-name>['\"]" .
+```
+
+Go:
+
+```bash
+rg -n "absurd\.Task\(|(Must)?Register\(|\"<task-name>\"" .
 ```
 
 If the task is waiting for an event, also search for the event name.
@@ -191,8 +198,30 @@ Use these on a blank or controlled database, or when the user explicitly asks:
 ```bash
 absurdctl init
 absurdctl schema-version
+absurdctl migrate --dry-run
 absurdctl migrate
+absurdctl migrate --from 0.4.0 --to main --dump-sql > absurd-migrations.sql
 absurdctl create-queue default
+absurdctl create-queue jobs --storage-mode partitioned
+```
+
+After upgrading a database schema to a version with per-claim tokens, restart workers that polled an older schema so they detect support on their first poll.
+
+### Queue policy, partitions, and cron
+
+Read-only inspection:
+
+```bash
+absurdctl queue-policy default
+absurdctl list-detach-candidates --queue jobs
+```
+
+State-changing maintenance (only when requested):
+
+```bash
+absurdctl queue-policy jobs --cleanup-ttl '30 days' --cleanup-limit 2000
+absurdctl cron --enable --queue jobs
+absurdctl detach-candidate --queue jobs <partition-table> --drop
 ```
 
 ## Safe operating rules
@@ -200,9 +229,12 @@ absurdctl create-queue default
 Be careful with state-changing commands. Unless the user clearly wants them, avoid running these blindly on a shared or production database:
 
 - `init`
-- `migrate`
+- `migrate` (except `--dry-run` / `--dump-sql`)
 - `create-queue`
 - `drop-queue`
+- `queue-policy` (when passing update flags)
+- `cron`
+- `detach-candidate`
 - `cleanup`
 - `cancel-task`
 - `retry-task`
